@@ -51,6 +51,7 @@ I2C_HandleTypeDef hi2c1;
 
 /* USER CODE BEGIN PV */
 BMP280_HandleTypeDef baro;
+MCP9808_HandleTypeDef mcp9808;
 FOO_HandleTypeDef foo; //TEMPLATE: we add a PV for foo
 LOGBUF_HandleTypeDef logbuf;   /* logs waiting for the next 5 s storage write */
 /* USER CODE END PV */
@@ -114,6 +115,15 @@ int main(void)
     printf("BMP280 init failed - check wiring/address (0x76 vs 0x77)\r\n");
   }
 
+  if (MCP9808_Init(&mcp9808, &hi2c1, MCP9808_I2C_ADDR) == HAL_OK)
+  {
+    Scheduler_AddTask(Task_MCP9808, 1000, "mcp9808");
+  }
+  else
+  {
+    printf("MCP9808 init failed - check wiring/address\r\n");
+  }
+
    /* TEMPLATE: initialize the component.
      &foo     - pointer to the handle that FOO_Init fills in
      &hi2c1   - which I2C bus the sensor is on
@@ -127,21 +137,8 @@ int main(void)
   {
     printf("FOO init failed - check wiring/address\r\n");
   }
-  Scheduler_AddTask(Task_BMP280, 1000, "bmp280");
-
-  // Verify MCP9808 is responding
-  if (HAL_I2C_IsDeviceReady(&hi2c1, MCP9808_ADDR, 3, 100) != HAL_OK)
-  {
-      Error_Handler();
-  }
-
-    printf("MCP9808 initialized\r\n");
-    fflush(stdout);
-
-    Scheduler_AddTask(Task_MCP9808, 1000, "mcp9808");
-
-  
-  Scheduler_AddTask(Task_FOO,     100, "foo"); //TEMPLATE: we add the foo task to our schedule
+  Scheduler_AddTask(Task_BMP280, 1000, "bmp280");  
+  Scheduler_AddTask(Task_FOO,     10000, "foo"); //TEMPLATE: we add the foo task to our schedule
 
   /* Logging: snapshot every sensor at 12.5 Hz into the buffer, and write the
      buffer to storage every 5 s. Added after the sensor tasks so that when
@@ -157,7 +154,6 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    printf("MCP9808 initialized\r\n");
     Scheduler_Update();
     //printf("Temp: %.2f C  Pressure: %.1f Pa\r\n", BMP280_GetTempC(&baro), BMP280_GetPressurePa(&baro));
     /* USER CODE END WHILE */
@@ -270,11 +266,9 @@ static void Task_BMP280(void)
 
 static void Task_MCP9808(void)
 {
-    float temperature_c;
-
-    if (MCP9808_ReadTemp(&hi2c1, &temperature_c) == HAL_OK)
+    if (MCP9808_Update(&mcp9808) == HAL_OK)
     {
-        printf("MCP9808 Temp: %.2f C\r\n", temperature_c);
+        printf("MCP9808 Temp: %.2f C\r\n", MCP9808_GetTempC(&mcp9808));
     }
     else
     {
@@ -304,7 +298,7 @@ static void Task_LogSample(void)
   e.timestamp_ms         = HAL_GetTick();
 
   e.lmt84_temp_c         = NAN;  /* LMT84_GetTempC(&lmt84)          */
-  e.mcp9808_temp_c       = NAN;  /* MCP9808_GetTempC(&mcp9808)      */
+  e.mcp9808_temp_c       = MCP9808_GetTempC(&mcp9808);
   e.ntc_temp_c           = NAN;  /* NTC_GetTempC(&ntc)              */
 
   e.ms5611_pressure_mbar = NAN;  /* MS5611_GetPressureMbar(&ms5611) */
