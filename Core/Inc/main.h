@@ -57,6 +57,8 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define SPI1_CS_Pin GPIO_PIN_4
+#define SPI1_CS_GPIO_Port GPIOA
 #define LED4_Pin GPIO_PIN_1
 #define LED4_GPIO_Port GPIOB
 #define LED5_Pin GPIO_PIN_2
@@ -75,7 +77,8 @@ void Error_Handler(void);
 #define LED7_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
-
+#define SD_SPI_HANDLE hspi1
+void myprintf(const char *fmt, ...);
 /* USER CODE END Private defines */
 
 #ifdef __cplusplus
