@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <math.h>
 #include "bmp280.h"
+#include "led.h"
 #include "logbuffer.h"
 #include "foo.h" //TEMPLATE: need to import our template foo component header file
 #include "scheduler.h"
@@ -63,6 +64,7 @@ static void MX_I2C1_Init(void);
 static void MX_IWDG_Init(void);
 /* USER CODE BEGIN PFP */
 static void Task_BMP280(void);
+static void Task_LED(void);
 static void Task_FOO(void); //TEMPLATE: we add a task for the foo componenet to be run in the main loop
 static void Task_LogSample(void);
 static void Task_LogFlush(void);
@@ -128,6 +130,16 @@ int main(void)
   {
     printf("FOO init failed - check wiring/address\r\n");
   }
+  Scheduler_AddTask(Task_BMP280, 1000, "bmp280");
+  Scheduler_AddTask(Task_FOO,     100, "foo"); //TEMPLATE: we add the foo task to our schedule 
+  Scheduler_AddTask(Task_LED, 50, "led"); // Add LED update task to scheduler
+  
+  //LED test code
+  LED_Blink(0, 100); // Blink LED3 every 500 ms
+  LED_Blink(1, 500);
+  LED_Blink(2, 1000);
+  LED_Blink(3, 333);
+  LED_On(4); // Turn on LED5
   /* Logging: snapshot every sensor at 12.5 Hz into the buffer, and write the
      buffer to storage every 5 s. Added after the sensor tasks so that when
      they're due in the same loop pass, the sensors update first and the log
@@ -263,12 +275,34 @@ static void MX_IWDG_Init(void)
   */
 static void MX_GPIO_Init(void)
 {
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, LED4_Pin|LED5_Pin|LED6_Pin|LED7_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOA, LED3_Pin|LED0_Pin|LED1_Pin|LED2_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pins : LED4_Pin LED5_Pin LED6_Pin LED7_Pin */
+  GPIO_InitStruct.Pin = LED4_Pin|LED5_Pin|LED6_Pin|LED7_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : LED3_Pin LED0_Pin LED1_Pin LED2_Pin */
+  GPIO_InitStruct.Pin = LED3_Pin|LED0_Pin|LED1_Pin|LED2_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -280,6 +314,10 @@ static void Task_BMP280(void)
 {
     BMP280_Update(&baro);
     printf("Temp: %.2f C  Pressure: %.1f Pa\r\n", BMP280_GetTempC(&baro), BMP280_GetPressurePa(&baro));
+}
+
+static void Task_LED(void) {
+  LED_Update();
 }
 //TEMPLATE: here, we define what happens during the foo task in the main loop. 
 static void Task_FOO(void)        
