@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <math.h>
 #include "bmp280.h"
+#include "mcp9808.h"
 #include "led.h"
 #include "logbuffer.h"
 #include "foo.h" //TEMPLATE: need to import our template foo component header file
@@ -61,6 +62,7 @@ SPI_HandleTypeDef hspi1;
 
 /* USER CODE BEGIN PV */
 BMP280_HandleTypeDef baro;
+MCP9808_HandleTypeDef mcp9808;
 FOO_HandleTypeDef foo; //TEMPLATE: we add a PV for foo
 LOGBUF_HandleTypeDef logbuf;   /* logs waiting for the next 5 s storage write */
 /* USER CODE END PV */
@@ -73,6 +75,7 @@ static void MX_IWDG_Init(void);
 static void MX_SPI1_Init(void);
 /* USER CODE BEGIN PFP */
 static void Task_BMP280(void);
+static void Task_MCP9808(void);
 static void Task_LED(void);
 static void Task_FOO(void); //TEMPLATE: we add a task for the foo componenet to be run in the main loop
 static void Task_LogSample(void);
@@ -138,6 +141,15 @@ int main(void)
   else
   {
     printf("BMP280 init failed - check wiring/address (0x76 vs 0x77)\r\n");
+  }
+
+  if (MCP9808_Init(&mcp9808, &hi2c1, MCP9808_I2C_ADDR) == HAL_OK)
+  {
+    Scheduler_AddTask(Task_MCP9808, 1000, "mcp9808");
+  }
+  else
+  {
+    printf("MCP9808 init failed - check wiring/address\r\n");
   }
 
    /* TEMPLATE: initialize the component.
@@ -387,6 +399,18 @@ static void Task_BMP280(void)
     printf("Temp: %.2f C  Pressure: %.1f Pa\r\n", BMP280_GetTempC(&baro), BMP280_GetPressurePa(&baro));
 }
 
+static void Task_MCP9808(void)
+{
+    if (MCP9808_Update(&mcp9808) == HAL_OK)
+    {
+        printf("MCP9808 Temp: %.2f C\r\n", MCP9808_GetTempC(&mcp9808));
+    }
+    else
+    {
+        printf("MCP9808 read failed\r\n");
+    }
+}
+
 static void Task_LED(void) {
   LED_Update();
 }
@@ -413,7 +437,7 @@ static void Task_LogSample(void)
   e.timestamp_ms         = HAL_GetTick();
 
   e.lmt84_temp_c         = NAN;  /* LMT84_GetTempC(&lmt84)          */
-  e.mcp9808_temp_c       = NAN;  /* MCP9808_GetTempC(&mcp9808)      */
+  e.mcp9808_temp_c       = MCP9808_GetTempC(&mcp9808);
   e.ntc_temp_c           = NAN;  /* NTC_GetTempC(&ntc)              */
 
   e.ms5611_pressure_mbar = NAN;  /* MS5611_GetPressureMbar(&ms5611) */
