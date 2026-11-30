@@ -26,22 +26,22 @@ FRESULT MICROSD_Init(void){
 
   UINT bw;
   const char *header = 
-    "timestamp_ms,
-    lmt84_temp_c,
-    mcp9808_temp_c,
-    ntc_temp_c,
-    ms5611_pressure_mbar,
-    ms5611_temp_c,
-    ina228_bus_v,
-    ina228_current_ma,
-    ina228_power_mw,
-    imu_accel_g[0],
-    imu_accel_g[1],
-    imu_accel_g[2],
-    imu_gyro_dps[0],
-    imu_gyro_dps[1],
-    imu_gyro_dps[2]
-    \r\n";
+    "timestamp_ms,"
+    "lmt84_temp_c,"
+    "mcp9808_temp_c,"
+    "ntc_temp_c,"
+    "ms5611_pressure_mbar,"
+    "ms5611_temp_c,"
+    "ina228_bus_v,"
+    "ina228_current_ma,"
+    "ina228_power_mw,"
+    "imu_accel_g[0],"
+    "imu_accel_g[1],"
+    "imu_accel_g[2],"
+    "imu_gyro_dps[0],"
+    "imu_gyro_dps[1],"
+    "imu_gyro_dps[2]"
+    "\r\n";
 
   fres = f_write(&fil, header, strlen(header), &bw);
   if(fres != FR_OK || bw < strlen(header)){
@@ -109,7 +109,7 @@ FRESULT MICROSD_Sync(void){
 
   fres = f_sync(&fil);
 
-  if(fres == FR_DISK_ERR || fres = FR_TIMEOUT){
+  if(fres == FR_DISK_ERR || fres == FR_TIMEOUT){
     fres = f_sync(&fil);
   }
 

@@ -121,9 +121,10 @@ int main(void)
   MX_I2C1_Init();
   MX_SPI1_Init();
   MX_FATFS_Init();
-
-  MICROSD_Init();
   /* USER CODE BEGIN 2 */
+  Scheduler_Init();
+  MICROSD_Init();
+
   // Initialize the BMP280 barometer.
   if (BMP280_Init(&baro, &hi2c1, 1000) == HAL_OK)
   {
