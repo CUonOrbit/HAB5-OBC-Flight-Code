@@ -18,15 +18,25 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "fatfs.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
+#include <math.h>
 #include "bmp280.h"
+#include "mcp9808.h"
+#include "led.h"
+#include "logbuffer.h"
 #include "foo.h" //TEMPLATE: need to import our template foo component header file
 #include "scheduler.h"
 #include "w25q128.h"
 #include "nvstore.h"
+#include "microsd.h"
+
+#include <string.h>
+#include <stdarg.h>
+
 extern void initialise_monitor_handles(void);
 /* USER CODE END Includes */
 
@@ -53,12 +63,17 @@ extern void initialise_monitor_handles(void);
 I2C_HandleTypeDef hi2c1;
 
 SPI_HandleTypeDef hspi2;
+IWDG_HandleTypeDef hiwdg;
+
+SPI_HandleTypeDef hspi1;
 
 /* USER CODE BEGIN PV */
 BMP280_HandleTypeDef baro;
+MCP9808_HandleTypeDef mcp9808;
 FOO_HandleTypeDef foo; //TEMPLATE: we add a PV for foo
 W25Q128_HandleTypeDef flash;
 NVSTORE_HandleTypeDef nv;   /* non-volatile vars (boot count, battery usage, ...) */
+LOGBUF_HandleTypeDef logbuf;   /* logs waiting for the next 5 s storage write */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -66,14 +81,29 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_SPI2_Init(void);
+static void MX_IWDG_Init(void);
+static void MX_SPI1_Init(void);
 /* USER CODE BEGIN PFP */
 static void Task_BMP280(void);
+static void Task_MCP9808(void);
+static void Task_LED(void);
 static void Task_FOO(void); //TEMPLATE: we add a task for the foo componenet to be run in the main loop
+static void Task_LogSample(void);
+static void Task_LogFlush(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+void myprintf(const char *fmt, ...) {
+  static char buffer[256];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(buffer, sizeof(buffer), fmt, args);
+  va_end(args);
 
+  printf("%s", buffer);
+  fflush(stdout);
+}
 /* USER CODE END 0 */
 
 /**
@@ -148,6 +178,12 @@ int main(void)
     printf("W25Q128 init failed - JEDEC ID %02X %02X %02X (expected EF 40 18). "
            "FF FF FF / 00 00 00 = check wiring/CS\r\n", id[0], id[1], id[2]);
   }
+  MX_IWDG_Init();
+  MX_SPI1_Init();
+  MX_FATFS_Init();
+  /* USER CODE BEGIN 2 */
+  Scheduler_Init();
+  MICROSD_Init();
 
   // Initialize the BMP280 barometer.
   if (BMP280_Init(&baro, &hi2c1, 1000) == HAL_OK)
@@ -159,6 +195,15 @@ int main(void)
     printf("BMP280 init failed - check wiring/address (0x76 vs 0x77)\r\n");
   }
 
+  if (MCP9808_Init(&mcp9808, &hi2c1, MCP9808_I2C_ADDR) == HAL_OK)
+  {
+    Scheduler_AddTask(Task_MCP9808, 1000, "mcp9808");
+  }
+  else
+  {
+    printf("MCP9808 init failed - check wiring/address\r\n");
+  }
+
    /* TEMPLATE: initialize the component.
      &foo     - pointer to the handle that FOO_Init fills in
      &hi2c1   - which I2C bus the sensor is on
@@ -166,13 +211,30 @@ int main(void)
      Only schedule the task if init succeeded. */
   if (FOO_Init(&foo, &hi2c1, 0x68 << 1) == HAL_OK)
   {
-    Scheduler_AddTask(Task_FOO, 100, "foo");
+    Scheduler_AddTask(Task_FOO, 1000, "foo");
   }
   else
   {
     printf("FOO init failed - check wiring/address\r\n");
   }
+  Scheduler_AddTask(Task_BMP280, 1000, "bmp280");
+  Scheduler_AddTask(Task_FOO,     100, "foo"); //TEMPLATE: we add the foo task to our schedule 
+  Scheduler_AddTask(Task_LED, 50, "led"); // Add LED update task to scheduler
   
+  //LED test code
+  LED_Blink(0, 100); // Blink LED3 every 500 ms
+  LED_Blink(1, 500);
+  LED_Blink(2, 1000);
+  LED_Blink(3, 333);
+  LED_On(4); // Turn on LED5
+  /* Logging: snapshot every sensor at 12.5 Hz into the buffer, and write the
+     buffer to storage every 5 s. Added after the sensor tasks so that when
+     they're due in the same loop pass, the sensors update first and the log
+     gets the newest values. */
+  LOGBUF_Init(&logbuf);
+  Scheduler_AddTask(Task_LogSample, LOG_SAMPLE_PERIOD_MS, "log_sample");
+  Scheduler_AddTask(Task_LogFlush,  LOG_FLUSH_PERIOD_MS,  "log_flush");
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -184,6 +246,7 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    HAL_IWDG_Refresh(&hiwdg);
   }
   /* USER CODE END 3 */
 }
@@ -205,9 +268,10 @@ void SystemClock_Config(void)
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI|RCC_OSCILLATORTYPE_LSI;
   RCC_OscInitStruct.HSIState = RCC_HSI_ON;
   RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.LSIState = RCC_LSI_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {
@@ -298,6 +362,68 @@ static void MX_SPI2_Init(void)
   /* USER CODE BEGIN SPI2_Init 2 */
 
   /* USER CODE END SPI2_Init 2 */
+  * @brief IWDG Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_IWDG_Init(void)
+{
+
+  /* USER CODE BEGIN IWDG_Init 0 */
+
+  /* USER CODE END IWDG_Init 0 */
+
+  /* USER CODE BEGIN IWDG_Init 1 */
+
+  /* USER CODE END IWDG_Init 1 */
+  hiwdg.Instance = IWDG;
+  hiwdg.Init.Prescaler = IWDG_PRESCALER_64;
+  hiwdg.Init.Reload = 2499;
+  if (HAL_IWDG_Init(&hiwdg) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN IWDG_Init 2 */
+
+  /* USER CODE END IWDG_Init 2 */
+
+}
+
+/**
+  * @brief SPI1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_SPI1_Init(void)
+{
+
+  /* USER CODE BEGIN SPI1_Init 0 */
+
+  /* USER CODE END SPI1_Init 0 */
+
+  /* USER CODE BEGIN SPI1_Init 1 */
+
+  /* USER CODE END SPI1_Init 1 */
+  /* SPI1 parameter configuration*/
+  hspi1.Instance = SPI1;
+  hspi1.Init.Mode = SPI_MODE_MASTER;
+  hspi1.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
+  hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
+  hspi1.Init.NSS = SPI_NSS_SOFT;
+  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_256;
+  hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi1.Init.CRCPolynomial = 10;
+  if (HAL_SPI_Init(&hspi1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN SPI1_Init 2 */
+
+  /* USER CODE END SPI1_Init 2 */
 
 }
 
@@ -314,6 +440,7 @@ static void MX_GPIO_Init(void)
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
@@ -325,6 +452,34 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
   HAL_GPIO_Init(FLASH_CS_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_WritePin(SPI1_CS_GPIO_Port, SPI1_CS_Pin, GPIO_PIN_SET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, LED4_Pin|LED5_Pin|LED6_Pin|LED7_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOA, LED3_Pin|LED0_Pin|LED1_Pin|LED2_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : SPI1_CS_Pin */
+  GPIO_InitStruct.Pin = SPI1_CS_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(SPI1_CS_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : LED4_Pin LED5_Pin LED6_Pin LED7_Pin */
+  GPIO_InitStruct.Pin = LED4_Pin|LED5_Pin|LED6_Pin|LED7_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : LED3_Pin LED0_Pin LED1_Pin LED2_Pin */
+  GPIO_InitStruct.Pin = LED3_Pin|LED0_Pin|LED1_Pin|LED2_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -337,11 +492,81 @@ static void Task_BMP280(void)
     BMP280_Update(&baro);
     printf("Temp: %.2f C  Pressure: %.1f Pa\r\n", BMP280_GetTempC(&baro), BMP280_GetPressurePa(&baro));
 }
+
+static void Task_MCP9808(void)
+{
+    if (MCP9808_Update(&mcp9808) == HAL_OK)
+    {
+        printf("MCP9808 Temp: %.2f C\r\n", MCP9808_GetTempC(&mcp9808));
+    }
+    else
+    {
+        printf("MCP9808 read failed\r\n");
+    }
+}
+
+static void Task_LED(void) {
+  LED_Update();
+}
 //TEMPLATE: here, we define what happens during the foo task in the main loop. 
 static void Task_FOO(void)        
 {
   FOO_Update(&foo);
   printf("foo: %.3f\r\n", FOO_GetSomeRandomData(&foo));
+}
+
+/*
+ * Build one log from the latest cached value of every sensor.
+ * Each sensor's own task updates its handle at that sensor's rate; the
+ * getters just return the cached value. So a sensor that hasn't produced a
+ * new reading since the last log simply repeats its previous one.
+ *
+ * TODO: as each sensor driver is added, replace its NAN with its getter.
+ * NAN (not 0) means "no data" shows up clearly in post-flight analysis.
+ */
+static void Task_LogSample(void)
+{
+  LOG_Entry e;
+
+  e.timestamp_ms         = HAL_GetTick();
+
+  e.lmt84_temp_c         = NAN;  /* LMT84_GetTempC(&lmt84)          */
+  e.mcp9808_temp_c       = MCP9808_GetTempC(&mcp9808);
+  e.ntc_temp_c           = NAN;  /* NTC_GetTempC(&ntc)              */
+
+  e.ms5611_pressure_mbar = NAN;  /* MS5611_GetPressureMbar(&ms5611) */
+  e.ms5611_temp_c        = NAN;  /* MS5611_GetTempC(&ms5611)        */
+
+  e.ina228_bus_v         = NAN;  /* INA228_GetBusVoltage(&ina228)   */
+  e.ina228_current_ma    = NAN;  /* INA228_GetCurrentmA(&ina228)    */
+  e.ina228_power_mw      = NAN;  /* INA228_GetPowermW(&ina228)      */
+
+  for (int i = 0; i < 3; i++)
+  {
+    e.imu_accel_g[i]     = NAN;  /* IMU_GetAccelG(&imu, i)          */
+    e.imu_gyro_dps[i]    = NAN;  /* IMU_GetGyroDps(&imu, i)         */
+  }
+
+  LOGBUF_Add(&logbuf, &e);       /* if full, it's dropped and counted */
+}
+
+/*
+ * Hand the whole buffer to each storage device, then empty it.
+ * Expect ~62-63 logs per flush (5000 ms / 80 ms).
+ */
+static void Task_LogFlush(void)
+{
+  /* Once they exist, add the writers once the drivers exist on this branch, e.g.
+       W25Q128_WriteLogs(&flash, &logbuf);
+       SD_WriteLogs(&sd, &logbuf);                                        */
+
+  printf("Log flush: %u logs, %lu dropped total\r\n",
+         (unsigned)LOGBUF_GetCount(&logbuf), (unsigned long)LOGBUF_GetDropped(&logbuf));
+
+  MICROSD_WriteTo(&logbuf);
+  MICROSD_Sync();
+
+  LOGBUF_Clear(&logbuf);
 }
 /* USER CODE END 4 */
 
