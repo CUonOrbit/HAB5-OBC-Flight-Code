@@ -32,6 +32,7 @@
 #include "scheduler.h"
 #include "w25q128.h"
 #include "nvstore.h"
+#include "flashlog.h"
 #include "microsd.h"
 
 #include <string.h>
@@ -50,7 +51,17 @@ extern void initialise_monitor_handles(void);
 /* Set to 1 to run the flash erase/write/read-back test at startup.
    It ERASES the last 4 KiB sector of the flash, so leave it 0 once
    that sector holds data you care about. */
-#define FLASH_RUN_SELF_TEST 1
+#define FLASH_RUN_SELF_TEST 0
+
+/* Set to 1 to print every log stored in the flash to the console (CSV) at
+   boot. Ground use: recovering data after a flight. MUST be 0 for flight. */
+#define FLASHLOG_DUMP_ON_BOOT 1
+
+/* Set to 1 to wipe the flash at boot: resets every NV variable (boot count,
+   battery usage, log address) and erases the whole log region (~40 s+).
+   Runs after the dump if both are 1. MUST be 0 for flight, otherwise a
+   reset mid-flight would wipe the logs already stored. */
+#define FLASHLOG_RESET_ON_BOOT 0
 
 /* USER CODE END PD */
 
@@ -62,10 +73,10 @@ extern void initialise_monitor_handles(void);
 /* Private variables ---------------------------------------------------------*/
 I2C_HandleTypeDef hi2c1;
 
-SPI_HandleTypeDef hspi2;
 IWDG_HandleTypeDef hiwdg;
 
 SPI_HandleTypeDef hspi1;
+SPI_HandleTypeDef hspi2;
 
 /* USER CODE BEGIN PV */
 BMP280_HandleTypeDef baro;
@@ -73,6 +84,7 @@ MCP9808_HandleTypeDef mcp9808;
 FOO_HandleTypeDef foo; //TEMPLATE: we add a PV for foo
 W25Q128_HandleTypeDef flash;
 NVSTORE_HandleTypeDef nv;   /* non-volatile vars (boot count, battery usage, ...) */
+FLASHLOG_HandleTypeDef flashlog;   /* telemetry log in the NOR flash */
 LOGBUF_HandleTypeDef logbuf;   /* logs waiting for the next 5 s storage write */
 /* USER CODE END PV */
 
@@ -80,9 +92,9 @@ LOGBUF_HandleTypeDef logbuf;   /* logs waiting for the next 5 s storage write */
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_I2C1_Init(void);
-static void MX_SPI2_Init(void);
 static void MX_IWDG_Init(void);
 static void MX_SPI1_Init(void);
+static void MX_SPI2_Init(void);
 /* USER CODE BEGIN PFP */
 static void Task_BMP280(void);
 static void Task_MCP9808(void);
@@ -136,14 +148,16 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_I2C1_Init();
+  MX_IWDG_Init();
+  MX_SPI1_Init();
   MX_SPI2_Init();
+  MX_FATFS_Init();
   /* USER CODE BEGIN 2 */
   Scheduler_Init();
 
   /* W25Q128 NOR flash on SPI2. Chip select is PB12, labelled FLASH_CS in the .ioc
      and configured as a plain GPIO output (not hardware NSS); the driver drives it.
-     No scheduler task: flash has no periodic job of its own. Other components
-     call W25Q128_Read/Write/Erase when they need to log or fetch data. */
+     No scheduler task of its own: Task_LogFlush writes the logs to it via flashlog. */
   if (W25Q128_Init(&flash, &hspi2, FLASH_CS_GPIO_Port, FLASH_CS_Pin) == HAL_OK)
   {
     printf("W25Q128 OK, %lu bytes\r\n", (unsigned long)W25Q128_GetCapacity(&flash));
@@ -166,6 +180,28 @@ int main(void)
       printf("Boot count: %lu  Battery usage: %lu\r\n",
              (unsigned long)NVSTORE_Get(&nv, NV_BOOT_COUNT),
              (unsigned long)NVSTORE_Get(&nv, NV_BATTERY_USAGE));
+
+      /* Telemetry log goes after the nvstore sectors. It needs NVSTORE to remember
+         where it got to, so it's only enabled when NVSTORE is working. */
+      if (FLASHLOG_Init(&flashlog, &flash, &nv) == HAL_OK)
+      {
+#if FLASHLOG_DUMP_ON_BOOT
+        if (FLASHLOG_Dump(&flashlog) != HAL_OK)
+        {
+          printf("FLASHLOG dump failed\r\n");
+        }
+#endif
+#if FLASHLOG_RESET_ON_BOOT
+        if (FLASHLOG_Reset(&flashlog) != HAL_OK)
+        {
+          printf("FLASHLOG reset failed\r\n");
+        }
+#endif
+        printf("FLASHLOG: %lu entries stored, room for %lu more%s\r\n",
+               (unsigned long)FLASHLOG_GetEntryCount(&flashlog),
+               (unsigned long)FLASHLOG_GetFreeEntries(&flashlog),
+               FLASHLOG_IsFull(&flashlog) ? " (FULL)" : "");
+      }
     }
     else
     {
@@ -178,11 +214,8 @@ int main(void)
     printf("W25Q128 init failed - JEDEC ID %02X %02X %02X (expected EF 40 18). "
            "FF FF FF / 00 00 00 = check wiring/CS\r\n", id[0], id[1], id[2]);
   }
-  MX_IWDG_Init();
-  MX_SPI1_Init();
-  MX_FATFS_Init();
-  /* USER CODE BEGIN 2 */
-  Scheduler_Init();
+
+  /* microSD on SPI1. Mounts the card and opens the CSV log. */
   MICROSD_Init();
 
   // Initialize the BMP280 barometer.
@@ -217,16 +250,16 @@ int main(void)
   {
     printf("FOO init failed - check wiring/address\r\n");
   }
-  Scheduler_AddTask(Task_BMP280, 1000, "bmp280");
-  Scheduler_AddTask(Task_FOO,     100, "foo"); //TEMPLATE: we add the foo task to our schedule 
-  Scheduler_AddTask(Task_LED, 50, "led"); // Add LED update task to scheduler
-  
-  //LED test code
-  LED_Blink(0, 100); // Blink LED3 every 500 ms
-  LED_Blink(1, 500);
-  LED_Blink(2, 1000);
-  LED_Blink(3, 333);
-  LED_On(4); // Turn on LED5
+
+  Scheduler_AddTask(Task_LED, 50, "led"); /* runs LED_Update() for blinking LEDs */
+
+  /* LED test code */
+  LED_Blink(0, 100);  /* LED0 blinks every 100 ms  */
+  LED_Blink(1, 500);  /* LED1 blinks every 500 ms  */
+  LED_Blink(2, 1000); /* LED2 blinks every 1000 ms */
+  LED_Blink(3, 333);  /* LED3 blinks every 333 ms  */
+  LED_On(4);          /* LED4 stays on             */
+
   /* Logging: snapshot every sensor at 12.5 Hz into the buffer, and write the
      buffer to storage every 5 s. Added after the sensor tasks so that when
      they're due in the same loop pass, the sensors update first and the log
@@ -328,40 +361,6 @@ static void MX_I2C1_Init(void)
 }
 
 /**
-  * @brief SPI2 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_SPI2_Init(void)
-{
-
-  /* USER CODE BEGIN SPI2_Init 0 */
-
-  /* USER CODE END SPI2_Init 0 */
-
-  /* USER CODE BEGIN SPI2_Init 1 */
-
-  /* USER CODE END SPI2_Init 1 */
-  /* SPI2 parameter configuration*/
-  hspi2.Instance = SPI2;
-  hspi2.Init.Mode = SPI_MODE_MASTER;
-  hspi2.Init.Direction = SPI_DIRECTION_2LINES;
-  hspi2.Init.DataSize = SPI_DATASIZE_8BIT;
-  hspi2.Init.CLKPolarity = SPI_POLARITY_LOW;
-  hspi2.Init.CLKPhase = SPI_PHASE_1EDGE;
-  hspi2.Init.NSS = SPI_NSS_SOFT;
-  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_2;
-  hspi2.Init.FirstBit = SPI_FIRSTBIT_MSB;
-  hspi2.Init.TIMode = SPI_TIMODE_DISABLE;
-  hspi2.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
-  hspi2.Init.CRCPolynomial = 10;
-  if (HAL_SPI_Init(&hspi2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN SPI2_Init 2 */
-
-  /* USER CODE END SPI2_Init 2 */
   * @brief IWDG Initialization Function
   * @param None
   * @retval None
@@ -428,6 +427,44 @@ static void MX_SPI1_Init(void)
 }
 
 /**
+  * @brief SPI2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_SPI2_Init(void)
+{
+
+  /* USER CODE BEGIN SPI2_Init 0 */
+
+  /* USER CODE END SPI2_Init 0 */
+
+  /* USER CODE BEGIN SPI2_Init 1 */
+
+  /* USER CODE END SPI2_Init 1 */
+  /* SPI2 parameter configuration*/
+  hspi2.Instance = SPI2;
+  hspi2.Init.Mode = SPI_MODE_MASTER;
+  hspi2.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi2.Init.DataSize = SPI_DATASIZE_8BIT;
+  hspi2.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi2.Init.CLKPhase = SPI_PHASE_1EDGE;
+  hspi2.Init.NSS = SPI_NSS_SOFT;
+  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_2;
+  hspi2.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi2.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi2.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi2.Init.CRCPolynomial = 10;
+  if (HAL_SPI_Init(&hspi2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN SPI2_Init 2 */
+
+  /* USER CODE END SPI2_Init 2 */
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -444,18 +481,13 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(FLASH_CS_GPIO_Port, FLASH_CS_Pin, GPIO_PIN_SET);
-
-  /*Configure GPIO pin : FLASH_CS_Pin */
-  GPIO_InitStruct.Pin = FLASH_CS_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
-  HAL_GPIO_Init(FLASH_CS_GPIO_Port, &GPIO_InitStruct);
   HAL_GPIO_WritePin(SPI1_CS_GPIO_Port, SPI1_CS_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, LED4_Pin|LED5_Pin|LED6_Pin|LED7_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(FLASH_CS_GPIO_Port, FLASH_CS_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOA, LED3_Pin|LED0_Pin|LED1_Pin|LED2_Pin, GPIO_PIN_RESET);
@@ -474,6 +506,13 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
+  /*Configure GPIO pin : FLASH_CS_Pin */
+  GPIO_InitStruct.Pin = FLASH_CS_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(FLASH_CS_GPIO_Port, &GPIO_InitStruct);
+
   /*Configure GPIO pins : LED3_Pin LED0_Pin LED1_Pin LED2_Pin */
   GPIO_InitStruct.Pin = LED3_Pin|LED0_Pin|LED1_Pin|LED2_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
@@ -487,6 +526,12 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+/* Called by FLASHLOG_Reset / FLASHLOG_Dump during their long loops. */
+void FLASHLOG_KeepAlive(void)
+{
+  HAL_IWDG_Refresh(&hiwdg);
+}
+
 static void Task_BMP280(void)
 {
     BMP280_Update(&baro);
@@ -526,8 +571,10 @@ static void Task_FOO(void)
  */
 static void Task_LogSample(void)
 {
+  static uint32_t next_log_id = 0;  /* counts every sample, even ones the buffer drops */
   LOG_Entry e;
 
+  e.log_id               = next_log_id++;
   e.timestamp_ms         = HAL_GetTick();
 
   e.lmt84_temp_c         = NAN;  /* LMT84_GetTempC(&lmt84)          */
@@ -556,12 +603,14 @@ static void Task_LogSample(void)
  */
 static void Task_LogFlush(void)
 {
-  /* Once they exist, add the writers once the drivers exist on this branch, e.g.
-       W25Q128_WriteLogs(&flash, &logbuf);
-       SD_WriteLogs(&sd, &logbuf);                                        */
-
   printf("Log flush: %u logs, %lu dropped total\r\n",
          (unsigned)LOGBUF_GetCount(&logbuf), (unsigned long)LOGBUF_GetDropped(&logbuf));
+
+  /* Flash first: it's quick and doesn't depend on the SD card being healthy. */
+  if (FLASHLOG_IsReady(&flashlog) && FLASHLOG_WriteLogs(&flashlog, &logbuf) != HAL_OK)
+  {
+    printf("FLASHLOG write failed%s\r\n", FLASHLOG_IsFull(&flashlog) ? " - flash log full" : "");
+  }
 
   MICROSD_WriteTo(&logbuf);
   MICROSD_Sync();

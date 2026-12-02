@@ -7,7 +7,7 @@
  *
  * Flash layout (W25Q128, 16 MiB):
  *   0x000000 - 0x001FFF   nvstore (2 x 4 KiB sectors)   <- this file
- *   0x002000 - ...        free for data logging (start at NVSTORE_END_ADDR)
+ *   0x002000 - ...        telemetry log (flashlog.c, starts at NVSTORE_END_ADDR)
  *   last sector           W25Q128 self-test scratch (when FLASH_RUN_SELF_TEST = 1)
  *
  * How it works (so you don't have to worry about flash wear or power cuts):
@@ -46,7 +46,7 @@
 typedef enum {
     NV_BOOT_COUNT = 0,     /* incremented once per boot in main.c */
     NV_BATTERY_USAGE,      /* e.g. mAh consumed - units up to whoever updates it */
-    NV_SPARE_2,
+    NV_FLASHLOG_ADDR,      /* next free byte of the flash telemetry log (flashlog.c) */
     NV_SPARE_3,
     NV_VAR_COUNT
 } NVSTORE_VarId;

@@ -58,6 +58,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/nvstore.c
     Core/Src/mcp9808.c
     Core/Src/logbuffer.c
+    Core/Src/flashlog.c
     Core/Src/foo.c #TEMPLATE: Need to add new c files here to build properly!
     FATFS/Target/user_diskio_spi.c
     Core/Src/microsd.c
