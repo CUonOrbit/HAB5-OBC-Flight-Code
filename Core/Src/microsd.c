@@ -26,6 +26,7 @@ FRESULT MICROSD_Init(void){
 
   UINT bw;
   const char *header = 
+    "log_id,"
     "timestamp_ms,"
     "lmt84_temp_c,"
     "mcp9808_temp_c,"
@@ -71,7 +72,8 @@ FRESULT MICROSD_WriteTo(const LOGBUF_HandleTypeDef *buf){
 
   for(uint16_t i = 0; i < buf->count; i++){
     int len = snprintf(csv_row, sizeof(csv_row), 
-      "%lu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\r\n", 
+      "%lu,%lu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\r\n", 
+      buf->entries[i].log_id,
       buf->entries[i].timestamp_ms, 
       buf->entries[i].lmt84_temp_c, 
       buf->entries[i].mcp9808_temp_c, 

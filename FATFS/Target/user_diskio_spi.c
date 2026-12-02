@@ -272,7 +272,13 @@ BYTE send_cmd (		/* Return value: R1 resp (bit7==1:Failed to send) */
 	}
 
 	/* Select the card and wait for ready except to stop multiple block read */
-	if (cmd != CMD12) {
+	if (cmd == CMD0) {
+		/* Don't require MISO to be high before CMD0. Some modules/cards hold it
+		   low until CMD0 is sent. USER_SPI_initialize() does the waiting. */
+		despiselect();
+		CS_LOW();
+		xchg_spi(0xFF);
+	} else if (cmd != CMD12) {
 		despiselect();
 		if (!spiselect()) return 0xFF;
 	}
@@ -330,8 +336,15 @@ inline DSTATUS USER_SPI_initialize (
 	FCLK_SLOW();
     for (n = 10; n; n--) xchg_spi(0xFF);    /* Send 80 dummy clocks */
 
+    /* If the MCU reset during a write, the card may still be busy. Give it up to
+       500 ms to finish, then continue even if MISO is still low (see send_cmd). */
+    spiselect();
+    despiselect();
+
     ty = 0;
-    BYTE r0 = send_cmd(CMD0, 0);
+    /* Retry CMD0: the first reply can be garbage while MISO changes from low to high */
+    BYTE r0 = 0xFF;
+    for (n = 10; n && r0 != 1; n--) r0 = send_cmd(CMD0, 0);
     myprintf("CMD0 resp: 0x%02X\r\n", r0);
     if (r0 == 1) {           /* Put the card SPI/Idle state */
         SPI_Timer_On(3000);                 /* Initialization timeout = 1 sec */
