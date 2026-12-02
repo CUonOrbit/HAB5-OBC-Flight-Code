@@ -27,6 +27,7 @@
 #include "logbuffer.h"
 #include "foo.h" //TEMPLATE: need to import our template foo component header file
 #include "scheduler.h"
+#include "thermistor.h"
 extern void initialise_monitor_handles(void);
 /* USER CODE END Includes */
 
@@ -46,20 +47,27 @@ extern void initialise_monitor_handles(void);
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+
 I2C_HandleTypeDef hi2c1;
 
 /* USER CODE BEGIN PV */
 BMP280_HandleTypeDef baro;
 FOO_HandleTypeDef foo; //TEMPLATE: we add a PV for foo
 LOGBUF_HandleTypeDef logbuf;   /* logs waiting for the next 5 s storage write */
+
+THERMISTOR_HandleTypeDef thermProbe; // thermistor probe
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_I2C1_Init(void);
+static void MX_ADC1_Init(void);
 /* USER CODE BEGIN PFP */
 static void Task_BMP280(void);
+static void Task_thermProbe(void);
 static void Task_FOO(void); //TEMPLATE: we add a task for the foo componenet to be run in the main loop
 static void Task_LogSample(void);
 static void Task_LogFlush(void);
@@ -100,7 +108,7 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_I2C1_Init();
-  Scheduler_Init();
+  MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
   // Initialize the BMP280 barometer.
   if (BMP280_Init(&baro, &hi2c1, 1000) == HAL_OK)
@@ -111,6 +119,15 @@ int main(void)
   {
     printf("BMP280 init failed - check wiring/address (0x76 vs 0x77)\r\n");
   }
+
+//init thermistor
+  if (THERMISTOR_Init(&thermProbe, &hadc1, ADC_CHANNEL_1, 47000, 3.3) == HAL_OK){
+    Scheduler_AddTask(Task_thermProbe, 1000, "thermProbe");
+  }
+  else{
+    printf("Thermistor fucked up\n");
+  }
+
 
    /* TEMPLATE: initialize the component.
      &foo     - pointer to the handle that FOO_Init fills in
@@ -190,6 +207,58 @@ void SystemClock_Config(void)
 }
 
 /**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+
+  /* USER CODE BEGIN ADC1_Init 0 */
+
+  /* USER CODE END ADC1_Init 0 */
+
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN ADC1_Init 1 */
+
+  /* USER CODE END ADC1_Init 1 */
+
+  /** Configure the global features of the ADC (Clock, Resolution, Data Alignment and number of conversion)
+  */
+  hadc1.Instance = ADC1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV2;
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc1.Init.ScanConvMode = DISABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.NbrOfConversion = 1;
+  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
+  */
+  sConfig.Channel = ADC_CHANNEL_1;
+  sConfig.Rank = 1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_3CYCLES;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC1_Init 2 */
+
+  /* USER CODE END ADC1_Init 2 */
+
+}
+
+/**
   * @brief I2C1 Initialization Function
   * @param None
   * @retval None
@@ -235,6 +304,7 @@ static void MX_GPIO_Init(void)
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
@@ -255,6 +325,10 @@ static void Task_FOO(void)
   printf("foo: %.3f\r\n", FOO_GetSomeRandomData(&foo));
 }
 
+static void Task_thermProbe(void){
+  THERMISTOR_Update(&thermProbe);
+  printf("Testing\n");
+}
 /*
  * Build one log from the latest cached value of every sensor.
  * Each sensor's own task updates its handle at that sensor's rate; the

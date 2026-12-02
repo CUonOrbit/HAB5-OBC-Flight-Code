@@ -61,7 +61,7 @@ typedef struct {
  * Returns HAL_OK if the chip answered with the expected ID and accepted
  * its config, HAL_ERROR otherwise (usually a wiring or address problem).
  */
-HAL_StatusTypeDef THERMISTOR_Init(THERMISTOR_HandleTypeDef *dev, THERMISTOR_HandleTypeDef *hadc, uint16_t adc_channel);
+HAL_StatusTypeDef THERMISTOR_Init(THERMISTOR_HandleTypeDef *dev, ADC_HandleTypeDef *hadc, uint32_t adc_channel, uint16_t PULL_UP_R, float VOLTAGE);
 
 /*
  * FOO_Update - do ONE bus read and refresh the cached values.
@@ -71,9 +71,13 @@ HAL_StatusTypeDef THERMISTOR_Init(THERMISTOR_HandleTypeDef *dev, THERMISTOR_Hand
  * Returns HAL_OK on success. On failure the cached values are left at the
  * last good reading.
  */
-HAL_StatusTypeDef THERMISTOR_Update(FOO_HandleTypeDef *dev);
+HAL_StatusTypeDef THERMISTOR_Update(THERMISTOR_HandleTypeDef *dev);
 
 /* Getters - return the most recent cached reading (no bus access). */
-float FOO_GetSomeRandomData(FOO_HandleTypeDef *dev);
+float THERMISTOR_GetCelsius(THERMISTOR_HandleTypeDef *dev);
+
+
+float THERMISTOR_GetKelvin(THERMISTOR_HandleTypeDef *dev);
+
 
 #endif /* THERMISTOR_H */
