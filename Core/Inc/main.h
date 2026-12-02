@@ -63,6 +63,8 @@ void Error_Handler(void);
 #define LED4_GPIO_Port GPIOB
 #define LED5_Pin GPIO_PIN_2
 #define LED5_GPIO_Port GPIOB
+#define FLASH_CS_Pin GPIO_PIN_12
+#define FLASH_CS_GPIO_Port GPIOB
 #define LED3_Pin GPIO_PIN_8
 #define LED3_GPIO_Port GPIOA
 #define LED0_Pin GPIO_PIN_11
