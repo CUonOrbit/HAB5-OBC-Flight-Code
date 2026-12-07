@@ -27,6 +27,7 @@
 #include "logbuffer.h"
 #include "foo.h" //TEMPLATE: need to import our template foo component header file
 #include "scheduler.h"
+#include "ms5611.h"
 extern void initialise_monitor_handles(void);
 /* USER CODE END Includes */
 
@@ -50,6 +51,7 @@ I2C_HandleTypeDef hi2c1;
 
 /* USER CODE BEGIN PV */
 BMP280_HandleTypeDef baro;
+MS5611_HandleTypeDef MS5611; /*create struct for C1-C6,i2c1 etc*/
 FOO_HandleTypeDef foo; //TEMPLATE: we add a PV for foo
 LOGBUF_HandleTypeDef logbuf;   /* logs waiting for the next 5 s storage write */
 /* USER CODE END PV */
@@ -60,7 +62,7 @@ static void MX_GPIO_Init(void);
 static void MX_I2C1_Init(void);
 /* USER CODE BEGIN PFP */
 static void Task_BMP280(void);
-static void Task_FOO(void); //TEMPLATE: we add a task for the foo componenet to be run in the main loop
+static void Task_MS5611(void);
 static void Task_LogSample(void);
 static void Task_LogFlush(void);
 /* USER CODE END PFP */
@@ -101,30 +103,34 @@ int main(void)
   MX_GPIO_Init();
   MX_I2C1_Init();
   Scheduler_Init();
-  /* USER CODE BEGIN 2 */
-  // Initialize the BMP280 barometer.
-  if (BMP280_Init(&baro, &hi2c1, 1000) == HAL_OK)
+
+
+
+if (MS5611_Init(&MS5611, &hi2c1, 0x76 << 1) == HAL_OK)
   {
-    Scheduler_AddTask(Task_BMP280, 1000, "bmp280");
+    Scheduler_AddTask(Task_MS5611, 100, "ms5611"); /*100ms achieves 5hz sampling rate*/
   }
   else
   {
-    printf("BMP280 init failed - check wiring/address (0x76 vs 0x77)\r\n");
+    printf("MS5611 init failed - check wiring/address (0x76 vs 0x77)\r\n");
   }
+  printf("Scanning I2C bus...\r\n");
+
+if (BMP280_Init(&baro, &hi2c1, 1000) == HAL_OK)
+{
+    Scheduler_AddTask(Task_BMP280, 100, "bmp280");
+}
+else
+{
+    printf("BMP280 init failed - check wiring/address (0x76 vs 0x77)\r\n");
+}
+
 
    /* TEMPLATE: initialize the component.
      &foo     - pointer to the handle that FOO_Init fills in
      &hi2c1   - which I2C bus the sensor is on
      0x68<<1  - sensor's 7-bit I2C address, shifted left 1 because HAL expects that
      Only schedule the task if init succeeded. */
-  if (FOO_Init(&foo, &hi2c1, 0x68 << 1) == HAL_OK)
-  {
-    Scheduler_AddTask(Task_FOO, 1000, "foo");
-  }
-  else
-  {
-    printf("FOO init failed - check wiring/address\r\n");
-  }
   /* Logging: snapshot every sensor at 12.5 Hz into the buffer, and write the
      buffer to storage every 5 s. Added after the sensor tasks so that when
      they're due in the same loop pass, the sensors update first and the log
@@ -243,18 +249,15 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+static void Task_MS5611(void)
+{
+    MS5611_Update(&MS5611);
+}
 static void Task_BMP280(void)
 {
     BMP280_Update(&baro);
     printf("Temp: %.2f C  Pressure: %.1f Pa\r\n", BMP280_GetTempC(&baro), BMP280_GetPressurePa(&baro));
 }
-//TEMPLATE: here, we define what happens during the foo task in the main loop. 
-static void Task_FOO(void)        
-{
-  FOO_Update(&foo);
-  printf("foo: %.3f\r\n", FOO_GetSomeRandomData(&foo));
-}
-
 /*
  * Build one log from the latest cached value of every sensor.
  * Each sensor's own task updates its handle at that sensor's rate; the
