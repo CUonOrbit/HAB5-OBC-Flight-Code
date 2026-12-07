@@ -29,6 +29,7 @@
 #include "logbuffer.h"
 #include "foo.h" //TEMPLATE: need to import our template foo component header file
 #include "scheduler.h"
+#include "ms5611.h"
 #include "w25q128.h"
 #include "nvstore.h"
 #include "flashlog.h"
@@ -100,6 +101,7 @@ SPI_HandleTypeDef hspi2;
 
 /* USER CODE BEGIN PV */
 MCP9808_HandleTypeDef mcp9808;
+MS5611_HandleTypeDef MS5611; /*create struct for C1-C6,i2c1 etc*/
 FOO_HandleTypeDef foo; //TEMPLATE: we add a PV for foo
 W25Q128_HandleTypeDef flash;
 NVSTORE_HandleTypeDef nv;   /* non-volatile vars (boot count, battery usage, ...) */
@@ -118,6 +120,7 @@ static void MX_SPI2_Init(void);
 static void Task_MCP9808(void);
 static void Task_LED(void);
 static void Task_FOO(void) __attribute__((unused)); //TEMPLATE: we add a task for the foo componenet to be run in the main loop
+static void Task_MS5611(void);
 static void Task_LogSample(void);
 static void Task_LogFlush(void);
 static void Task_Health(void);
@@ -244,6 +247,17 @@ int main(void)
 #endif
 
   Scheduler_AddTask(Task_MCP9808, 1000, "mcp9808");
+
+  /* MS5611 barometer: old-style init carried over from feature/ms5611-driver.
+     TODO: move to HEALTH_AddModule(HEALTH_MS5611, ..., Start_MS5611) like the MCP9808. */
+  if (MS5611_Init(&MS5611, &hi2c1, 0x76 << 1) == HAL_OK)
+  {
+    Scheduler_AddTask(Task_MS5611, 100, "ms5611"); /*100ms achieves 5hz sampling rate*/
+  }
+  else
+  {
+    printf("MS5611 init failed - check wiring/address (0x76 vs 0x77)\r\n");
+  }
 
   Scheduler_AddTask(Task_LED, 50, "led"); /* runs LED_Update() for blinking LEDs */
   Scheduler_AddTask(Task_Health, HEALTH_TASK_PERIOD_MS, "health"); /* re-init modules in ERROR */
@@ -718,6 +732,11 @@ static void Task_FOO(void)
   {
     printf("foo: %.3f\r\n", FOO_GetSomeRandomData(&foo));
   }
+}
+
+static void Task_MS5611(void)
+{
+    MS5611_Update(&MS5611);
 }
 
 /*
