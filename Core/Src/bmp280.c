@@ -103,12 +103,12 @@ static uint32_t CompensatePressure(BMP280_HandleTypeDef *dev, int32_t adc_P)
     return (uint32_t)p; /* Q24.8 format, i.e. divide by 256 for Pa */
 }
 
-void BMP280_Update(BMP280_HandleTypeDef *dev)
+HAL_StatusTypeDef BMP280_Update(BMP280_HandleTypeDef *dev)
 {
     uint32_t now = HAL_GetTick();
     if ((now - dev->last_read) < dev->interval_ms)
     {
-        return;
+        return HAL_OK;
     }
     dev->last_read = now;
 
@@ -116,11 +116,18 @@ void BMP280_Update(BMP280_HandleTypeDef *dev)
     HAL_StatusTypeDef status = ReadRegisters(dev, BMP280_REG_PRESS_MSB, buf, 6);
     if (status != HAL_OK)
     {
-        return;
+        return HAL_ERROR;
     }
 
     int32_t adc_P = (int32_t)((buf[0] << 12) | (buf[1] << 4) | (buf[2] >> 4));
     int32_t adc_T = (int32_t)((buf[3] << 12) | (buf[4] << 4) | (buf[5] >> 4));
+
+    /* 0x80000 is the reset value: no measurement has been made, i.e. the
+       sensor is in sleep mode (it reset and lost its config). */
+    if (adc_P == 0x80000 || adc_T == 0x80000)
+    {
+        return HAL_ERROR;
+    }
 
     int32_t temp_raw = CompensateTemperature(dev, adc_T);
     uint32_t press_raw = CompensatePressure(dev, adc_P);
@@ -128,6 +135,7 @@ void BMP280_Update(BMP280_HandleTypeDef *dev)
     dev->last_temp_c      = temp_raw / 100.0f;
     dev->last_pressure_pa = press_raw / 256.0f;
 
+    return HAL_OK;
 }
 
 float BMP280_GetTempC(BMP280_HandleTypeDef *dev)

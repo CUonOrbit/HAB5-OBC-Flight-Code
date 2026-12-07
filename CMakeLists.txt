@@ -63,6 +63,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     FATFS/Target/user_diskio_spi.c
     Core/Src/microsd.c
     Core/Src/led.c
+    Core/Src/health.c
 )
 
 # Add include paths
