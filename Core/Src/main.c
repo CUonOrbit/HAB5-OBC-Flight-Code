@@ -24,7 +24,6 @@
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
 #include <math.h>
-#include "bmp280.h"
 #include "mcp9808.h"
 #include "led.h"
 #include "logbuffer.h"
@@ -34,6 +33,7 @@
 #include "nvstore.h"
 #include "flashlog.h"
 #include "microsd.h"
+#include "health.h"
 
 #include <string.h>
 #include <stdarg.h>
@@ -55,13 +55,33 @@ extern void initialise_monitor_handles(void);
 
 /* Set to 1 to print every log stored in the flash to the console (CSV) at
    boot. Ground use: recovering data after a flight. MUST be 0 for flight. */
-#define FLASHLOG_DUMP_ON_BOOT 1
+#define FLASHLOG_DUMP_ON_BOOT 0
 
 /* Set to 1 to wipe the flash at boot: resets every NV variable (boot count,
    battery usage, log address) and erases the whole log region (~40 s+).
    Runs after the dump if both are 1. MUST be 0 for flight, otherwise a
    reset mid-flight would wipe the logs already stored. */
 #define FLASHLOG_RESET_ON_BOOT 0
+
+/* TEMPLATE: the foo component is an example only (there's no real device),
+   so it isn't started. Set to 1 to run it; it will then fail init and show
+   as an error on the status LED. */
+#define FOO_TEMPLATE_ENABLED 0
+
+/* Status LEDs (see health.h). Each blink is a 250 ms flash.
+   Module LED: off while OK; flashes every 2 s while the module is in ERROR
+   (re-init being retried).
+   System status LED: flashes every 5 s while every module is nominal, every
+   2 s while any module is in ERROR. */
+#define LED_HEALTH_STATUS   8   /* external status LED, PA2 */
+#define LED_HEALTH_MICROSD  0
+#define LED_HEALTH_FLASH    1   /* W25Q128 NOR flash (+ NVSTORE, FLASHLOG) */
+#define LED_HEALTH_MS5611   2   /* barometer */
+#define LED_HEALTH_IMU      3
+#define LED_HEALTH_MCP9808  4   /* digital temperature */
+#define LED_HEALTH_LMT84    5   /* analog temperature */
+#define LED_HEALTH_NTC      6   /* 10k NTC thermistor */
+#define LED_HEALTH_INA228   7   /* power monitor */
 
 /* USER CODE END PD */
 
@@ -79,7 +99,6 @@ SPI_HandleTypeDef hspi1;
 SPI_HandleTypeDef hspi2;
 
 /* USER CODE BEGIN PV */
-BMP280_HandleTypeDef baro;
 MCP9808_HandleTypeDef mcp9808;
 FOO_HandleTypeDef foo; //TEMPLATE: we add a PV for foo
 W25Q128_HandleTypeDef flash;
@@ -96,12 +115,20 @@ static void MX_IWDG_Init(void);
 static void MX_SPI1_Init(void);
 static void MX_SPI2_Init(void);
 /* USER CODE BEGIN PFP */
-static void Task_BMP280(void);
 static void Task_MCP9808(void);
 static void Task_LED(void);
-static void Task_FOO(void); //TEMPLATE: we add a task for the foo componenet to be run in the main loop
+static void Task_FOO(void) __attribute__((unused)); //TEMPLATE: we add a task for the foo componenet to be run in the main loop
 static void Task_LogSample(void);
 static void Task_LogFlush(void);
+static void Task_Health(void);
+
+/* Module init functions: used at boot and for every recovery attempt by the
+   health monitor, so each must be safe to call more than once. */
+static HAL_StatusTypeDef Start_Flash(void);
+static HAL_StatusTypeDef Start_MicroSD(void);
+static HAL_StatusTypeDef Start_MCP9808(void);
+static HAL_StatusTypeDef Start_FOO(void) __attribute__((unused)); //TEMPLATE: every component gets an init function for the health monitor
+static void I2C1_RecoverBus(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -155,110 +182,71 @@ int main(void)
   /* USER CODE BEGIN 2 */
   Scheduler_Init();
 
-  /* W25Q128 NOR flash on SPI2. Chip select is PB12, labelled FLASH_CS in the .ioc
-     and configured as a plain GPIO output (not hardware NSS); the driver drives it.
-     No scheduler task of its own: Task_LogFlush writes the logs to it via flashlog. */
-  if (W25Q128_Init(&flash, &hspi2, FLASH_CS_GPIO_Port, FLASH_CS_Pin) == HAL_OK)
+  HEALTH_SetStatusLed(LED_HEALTH_STATUS);
+
+  /* Bring up every module through the health monitor (health.h). Each one
+     ends up OK (status LED solid) or ERROR (LED blinking, re-init retried
+     every retry_ms). Tasks are always scheduled and skip their work while
+     their module isn't OK, so a module that recovers just carries on.
+     Arguments: id, name, LED, failures in a row before ERROR, retry ms, init. */
+
+  /* W25Q128 NOR flash on SPI2 + NVSTORE + FLASHLOG, as one module.
+     Storage modules go into ERROR on the first failed write. */
+  if (HEALTH_AddModule(HEALTH_FLASH, "flash", LED_HEALTH_FLASH, 1, 5000, Start_Flash) == HAL_OK)
   {
-    printf("W25Q128 OK, %lu bytes\r\n", (unsigned long)W25Q128_GetCapacity(&flash));
+    /* Boot-only extras: not repeated when the flash is re-initialised. */
 #if FLASH_RUN_SELF_TEST
     uint32_t test_sector = W25Q128_GetCapacity(&flash) - W25Q128_SECTOR_SIZE;
     W25Q128_TestResult result = W25Q128_SelfTest(&flash, test_sector);
     printf("W25Q128 self-test @0x%06lX: %s\r\n", (unsigned long)test_sector,
            W25Q128_TestResultToString(result));
 #endif
-
-    /* Non-volatile variables live in the first 8 KiB of the flash.
-       Count this boot and save it straight away. */
-    if (NVSTORE_Init(&nv, &flash) == HAL_OK)
-    {
-      NVSTORE_Set(&nv, NV_BOOT_COUNT, NVSTORE_Get(&nv, NV_BOOT_COUNT) + 1);
-      if (NVSTORE_Save(&nv) != HAL_OK)
-      {
-        printf("NVSTORE save failed\r\n");
-      }
-      printf("Boot count: %lu  Battery usage: %lu\r\n",
-             (unsigned long)NVSTORE_Get(&nv, NV_BOOT_COUNT),
-             (unsigned long)NVSTORE_Get(&nv, NV_BATTERY_USAGE));
-
-      /* Telemetry log goes after the nvstore sectors. It needs NVSTORE to remember
-         where it got to, so it's only enabled when NVSTORE is working. */
-      if (FLASHLOG_Init(&flashlog, &flash, &nv) == HAL_OK)
-      {
 #if FLASHLOG_DUMP_ON_BOOT
-        if (FLASHLOG_Dump(&flashlog) != HAL_OK)
-        {
-          printf("FLASHLOG dump failed\r\n");
-        }
+    if (FLASHLOG_Dump(&flashlog) != HAL_OK)
+    {
+      printf("FLASHLOG dump failed\r\n");
+    }
 #endif
 #if FLASHLOG_RESET_ON_BOOT
-        if (FLASHLOG_Reset(&flashlog) != HAL_OK)
-        {
-          printf("FLASHLOG reset failed\r\n");
-        }
-#endif
-        printf("FLASHLOG: %lu entries stored, room for %lu more%s\r\n",
-               (unsigned long)FLASHLOG_GetEntryCount(&flashlog),
-               (unsigned long)FLASHLOG_GetFreeEntries(&flashlog),
-               FLASHLOG_IsFull(&flashlog) ? " (FULL)" : "");
-      }
-    }
-    else
+    if (FLASHLOG_Reset(&flashlog) != HAL_OK)
     {
-      printf("NVSTORE init failed\r\n");
+      printf("FLASHLOG reset failed\r\n");
     }
-  }
-  else
-  {
-    const uint8_t *id = W25Q128_GetJedecId(&flash);
-    printf("W25Q128 init failed - JEDEC ID %02X %02X %02X (expected EF 40 18). "
-           "FF FF FF / 00 00 00 = check wiring/CS\r\n", id[0], id[1], id[2]);
+#endif
   }
 
-  /* microSD on SPI1. Mounts the card and opens the CSV log. */
-  MICROSD_Init();
+  /* microSD on SPI1. Re-init can block a few seconds with a bad card, so
+     don't retry it more often than the 5 s log flush. */
+  HEALTH_AddModule(HEALTH_MICROSD, "microsd", LED_HEALTH_MICROSD, 1, 5000, Start_MicroSD);
 
-  // Initialize the BMP280 barometer.
-  if (BMP280_Init(&baro, &hi2c1, 1000) == HAL_OK)
-  {
-    Scheduler_AddTask(Task_BMP280, 1000, "bmp280");
-  }
-  else
-  {
-    printf("BMP280 init failed - check wiring/address (0x76 vs 0x77)\r\n");
-  }
+  /* Sensors: 3 failed reads in a row before ERROR, so one glitch on the
+     bus doesn't trigger a re-init. */
+  HEALTH_AddModule(HEALTH_MCP9808, "mcp9808", LED_HEALTH_MCP9808, 3, 2000, Start_MCP9808);
 
-  if (MCP9808_Init(&mcp9808, &hi2c1, MCP9808_I2C_ADDR) == HAL_OK)
-  {
-    Scheduler_AddTask(Task_MCP9808, 1000, "mcp9808");
-  }
-  else
-  {
-    printf("MCP9808 init failed - check wiring/address\r\n");
-  }
+  /* TODO: register each sensor here as its driver is added (its LED stays
+     off until then):
+     HEALTH_AddModule(HEALTH_MS5611, "ms5611", LED_HEALTH_MS5611, 3, 2000, Start_MS5611);
+     HEALTH_AddModule(HEALTH_IMU,    "imu",    LED_HEALTH_IMU,    3, 2000, Start_IMU);
+     HEALTH_AddModule(HEALTH_LMT84,  "lmt84",  LED_HEALTH_LMT84,  3, 2000, Start_LMT84);
+     HEALTH_AddModule(HEALTH_NTC,    "ntc",    LED_HEALTH_NTC,    3, 2000, Start_NTC);
+     HEALTH_AddModule(HEALTH_INA228, "ina228", LED_HEALTH_INA228, 3, 2000, Start_INA228); */
 
-   /* TEMPLATE: initialize the component.
-     &foo     - pointer to the handle that FOO_Init fills in
-     &hi2c1   - which I2C bus the sensor is on
-     0x68<<1  - sensor's 7-bit I2C address, shifted left 1 because HAL expects that
-     Only schedule the task if init succeeded. */
-  if (FOO_Init(&foo, &hi2c1, 0x68 << 1) == HAL_OK)
-  {
-    Scheduler_AddTask(Task_FOO, 1000, "foo");
-  }
-  else
-  {
-    printf("FOO init failed - check wiring/address\r\n");
-  }
+  /* TEMPLATE: register the component with the health monitor.
+     HEALTH_FOO      - its entry in the HEALTH_ModuleId enum (health.h)
+     HEALTH_NO_LED   - its status LED number, or HEALTH_NO_LED if it has none
+     3, 2000         - ERROR after 3 failed updates in a row; retry init every 2 s
+     Start_FOO       - init function, called now and for every recovery attempt
+     The task is scheduled whether or not init worked (it checks HEALTH_IsOk).
+     (Disabled by FOO_TEMPLATE_ENABLED: a real component has no #if.) */
+#if FOO_TEMPLATE_ENABLED
+  HEALTH_AddModule(HEALTH_FOO, "foo", HEALTH_NO_LED, 3, 2000, Start_FOO);
+  Scheduler_AddTask(Task_FOO, 1000, "foo");
+#endif
+
+  Scheduler_AddTask(Task_MCP9808, 1000, "mcp9808");
 
   Scheduler_AddTask(Task_LED, 50, "led"); /* runs LED_Update() for blinking LEDs */
-
-  /* LED test code */
-  LED_Blink(0, 100);  /* LED0 blinks every 100 ms  */
-  LED_Blink(1, 500);  /* LED1 blinks every 500 ms  */
-  LED_Blink(2, 1000); /* LED2 blinks every 1000 ms */
-  LED_Blink(3, 333);  /* LED3 blinks every 333 ms  */
-  LED_On(4);          /* LED4 stays on             */
+  Scheduler_AddTask(Task_Health, HEALTH_TASK_PERIOD_MS, "health"); /* re-init modules in ERROR */
 
   /* Logging: snapshot every sensor at 12.5 Hz into the buffer, and write the
      buffer to storage every 5 s. Added after the sensor tasks so that when
@@ -275,7 +263,6 @@ int main(void)
   while (1)
   {
     Scheduler_Update();
-    //printf("Temp: %.2f C  Pressure: %.1f Pa\r\n", BMP280_GetTempC(&baro), BMP280_GetPressurePa(&baro));
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -481,6 +468,10 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOA, LED8_Pin|LED3_Pin|LED0_Pin|LED1_Pin
+                          |LED2_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(SPI1_CS_GPIO_Port, SPI1_CS_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
@@ -489,8 +480,14 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(FLASH_CS_GPIO_Port, FLASH_CS_Pin, GPIO_PIN_SET);
 
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, LED3_Pin|LED0_Pin|LED1_Pin|LED2_Pin, GPIO_PIN_RESET);
+  /*Configure GPIO pins : LED8_Pin LED3_Pin LED0_Pin LED1_Pin
+                           LED2_Pin */
+  GPIO_InitStruct.Pin = LED8_Pin|LED3_Pin|LED0_Pin|LED1_Pin
+                          |LED2_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /*Configure GPIO pin : SPI1_CS_Pin */
   GPIO_InitStruct.Pin = SPI1_CS_Pin;
@@ -513,13 +510,6 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
   HAL_GPIO_Init(FLASH_CS_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : LED3_Pin LED0_Pin LED1_Pin LED2_Pin */
-  GPIO_InitStruct.Pin = LED3_Pin|LED0_Pin|LED1_Pin|LED2_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
   /* USER CODE END MX_GPIO_Init_2 */
@@ -532,32 +522,202 @@ void FLASHLOG_KeepAlive(void)
   HAL_IWDG_Refresh(&hiwdg);
 }
 
-static void Task_BMP280(void)
+/* Called by the health monitor just before each re-init attempt. */
+void HEALTH_KeepAlive(void)
 {
-    BMP280_Update(&baro);
-    printf("Temp: %.2f C  Pressure: %.1f Pa\r\n", BMP280_GetTempC(&baro), BMP280_GetPressurePa(&baro));
+  HAL_IWDG_Refresh(&hiwdg);
+}
+
+/* ---- Module init functions (boot + recovery) ---------------------------- */
+
+/* W25Q128 NOR flash on SPI2. Chip select is PB12, labelled FLASH_CS in the .ioc
+   and configured as a plain GPIO output (not hardware NSS); the driver drives it.
+   No scheduler task of its own: Task_LogFlush writes the logs to it via flashlog.
+   NVSTORE and FLASHLOG depend on it, so all three are one health module.
+   Re-running this is safe: NVSTORE reloads the newest saved record and
+   FLASHLOG picks up the saved write address. */
+static HAL_StatusTypeDef Start_Flash(void)
+{
+  static uint8_t boot_counted = 0;   /* count the boot once, not on every recovery */
+
+  if (W25Q128_Init(&flash, &hspi2, FLASH_CS_GPIO_Port, FLASH_CS_Pin) != HAL_OK)
+  {
+    const uint8_t *id = W25Q128_GetJedecId(&flash);
+    printf("W25Q128 init failed - JEDEC ID %02X %02X %02X (expected EF 40 18). "
+           "FF FF FF / 00 00 00 = check wiring/CS\r\n", id[0], id[1], id[2]);
+    return HAL_ERROR;
+  }
+  printf("W25Q128 OK, %lu bytes\r\n", (unsigned long)W25Q128_GetCapacity(&flash));
+
+  /* Non-volatile variables live in the first 8 KiB of the flash. */
+  if (NVSTORE_Init(&nv, &flash) != HAL_OK)
+  {
+    printf("NVSTORE init failed\r\n");
+    return HAL_ERROR;
+  }
+
+  if (!boot_counted)
+  {
+    NVSTORE_Set(&nv, NV_BOOT_COUNT, NVSTORE_Get(&nv, NV_BOOT_COUNT) + 1);
+    if (NVSTORE_Save(&nv) != HAL_OK)
+    {
+      printf("NVSTORE save failed\r\n");
+      return HAL_ERROR;
+    }
+    boot_counted = 1;
+  }
+  printf("Boot count: %lu  Battery usage: %lu\r\n",
+         (unsigned long)NVSTORE_Get(&nv, NV_BOOT_COUNT),
+         (unsigned long)NVSTORE_Get(&nv, NV_BATTERY_USAGE));
+
+  /* Telemetry log goes after the nvstore sectors and uses NVSTORE to
+     remember where it got to. */
+  if (FLASHLOG_Init(&flashlog, &flash, &nv) != HAL_OK)
+  {
+    printf("FLASHLOG init failed\r\n");
+    return HAL_ERROR;
+  }
+  printf("FLASHLOG: %lu entries stored, room for %lu more%s\r\n",
+         (unsigned long)FLASHLOG_GetEntryCount(&flashlog),
+         (unsigned long)FLASHLOG_GetFreeEntries(&flashlog),
+         FLASHLOG_IsFull(&flashlog) ? " (FULL)" : "");
+  return HAL_OK;
+}
+
+/* microSD on SPI1. Mounts the card and opens the CSV log (appends on re-init). */
+static HAL_StatusTypeDef Start_MicroSD(void)
+{
+  return (MICROSD_Init() == FR_OK) ? HAL_OK : HAL_ERROR;
+}
+
+static HAL_StatusTypeDef Start_MCP9808(void)
+{
+  I2C1_RecoverBus();
+  if (MCP9808_Init(&mcp9808, &hi2c1, MCP9808_I2C_ADDR) != HAL_OK)
+  {
+    printf("MCP9808 init failed - check wiring/address\r\n");
+    return HAL_ERROR;
+  }
+  return HAL_OK;
+}
+
+/* TEMPLATE: the component's init function for the health monitor.
+     &foo     - pointer to the handle that FOO_Init fills in
+     &hi2c1   - which I2C bus the sensor is on
+     0x68<<1  - sensor's 7-bit I2C address, shifted left 1 because HAL expects that
+   I2C components call I2C1_RecoverBus() first in case a device is holding the bus. */
+static HAL_StatusTypeDef Start_FOO(void)
+{
+  I2C1_RecoverBus();
+  if (FOO_Init(&foo, &hi2c1, 0x68 << 1) != HAL_OK)
+  {
+    printf("FOO init failed - check wiring/address\r\n");
+    return HAL_ERROR;
+  }
+  return HAL_OK;
+}
+
+/*
+ * Free I2C1 if it's stuck. If a sensor resets or glitches mid-transfer it can
+ * keep holding SDA low, and the STM32 I2C peripheral can latch its BUSY flag;
+ * either way every transfer on the bus then fails. Fix: clock SCL by hand
+ * (up to 9 pulses) until the device lets go of SDA, send a STOP, then reset
+ * and re-initialise the peripheral. Does nothing if the bus is idle.
+ * I2C1: SCL = PB6, SDA = PB7 (see HAL_I2C_MspInit).
+ */
+static void I2C1_RecoverBus(void)
+{
+  const uint16_t SCL = GPIO_PIN_6;
+  const uint16_t SDA = GPIO_PIN_7;
+
+  if (HAL_GPIO_ReadPin(GPIOB, SDA) == GPIO_PIN_SET &&
+      !__HAL_I2C_GET_FLAG(&hi2c1, I2C_FLAG_BUSY))
+  {
+    return;   /* bus is fine */
+  }
+  printf("I2C1 bus stuck - recovering\r\n");
+
+  HAL_I2C_DeInit(&hi2c1);   /* releases PB6/PB7 */
+
+  /* Both lines as open-drain outputs, released (high). */
+  GPIO_InitTypeDef g = {0};
+  g.Pin   = SCL | SDA;
+  g.Mode  = GPIO_MODE_OUTPUT_OD;
+  g.Pull  = GPIO_NOPULL;
+  g.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_WritePin(GPIOB, SCL | SDA, GPIO_PIN_SET);
+  HAL_GPIO_Init(GPIOB, &g);
+  HAL_Delay(1);
+
+  /* Clock out whatever byte the device thinks it's sending. */
+  for (int i = 0; i < 9 && HAL_GPIO_ReadPin(GPIOB, SDA) == GPIO_PIN_RESET; i++)
+  {
+    HAL_GPIO_WritePin(GPIOB, SCL, GPIO_PIN_RESET);
+    HAL_Delay(1);
+    HAL_GPIO_WritePin(GPIOB, SCL, GPIO_PIN_SET);
+    HAL_Delay(1);
+  }
+
+  /* STOP condition: SDA low -> high while SCL is high. */
+  HAL_GPIO_WritePin(GPIOB, SCL, GPIO_PIN_RESET);
+  HAL_Delay(1);
+  HAL_GPIO_WritePin(GPIOB, SDA, GPIO_PIN_RESET);
+  HAL_Delay(1);
+  HAL_GPIO_WritePin(GPIOB, SCL, GPIO_PIN_SET);
+  HAL_Delay(1);
+  HAL_GPIO_WritePin(GPIOB, SDA, GPIO_PIN_SET);
+  HAL_Delay(1);
+
+  /* Reset the peripheral (clears a latched BUSY flag), then set it up again.
+     HAL_I2C_Init -> HAL_I2C_MspInit puts the pins back in I2C mode. */
+  __HAL_RCC_I2C1_FORCE_RESET();
+  __HAL_RCC_I2C1_RELEASE_RESET();
+  MX_I2C1_Init();
+}
+
+/* ---- Tasks -------------------------------------------------------------- */
+
+static void Task_Health(void)
+{
+  HEALTH_Update();
 }
 
 static void Task_MCP9808(void)
 {
-    if (MCP9808_Update(&mcp9808) == HAL_OK)
-    {
-        printf("MCP9808 Temp: %.2f C\r\n", MCP9808_GetTempC(&mcp9808));
-    }
-    else
-    {
-        printf("MCP9808 read failed\r\n");
-    }
+  if (!HEALTH_IsOk(HEALTH_MCP9808))
+  {
+    return;
+  }
+  HAL_StatusTypeDef status = MCP9808_Update(&mcp9808);
+  HEALTH_Report(HEALTH_MCP9808, status);
+  if (status == HAL_OK)
+  {
+    printf("MCP9808 Temp: %.2f C\r\n", MCP9808_GetTempC(&mcp9808));
+  }
+  else
+  {
+    printf("MCP9808 read failed\r\n");
+  }
 }
 
 static void Task_LED(void) {
   LED_Update();
 }
-//TEMPLATE: here, we define what happens during the foo task in the main loop. 
-static void Task_FOO(void)        
+//TEMPLATE: here, we define what happens during the foo task in the main loop.
+//Skip the work while the component is in ERROR, and report every result to
+//the health monitor so it can tell when the component has failed.
+static void Task_FOO(void)
 {
-  FOO_Update(&foo);
-  printf("foo: %.3f\r\n", FOO_GetSomeRandomData(&foo));
+  if (!HEALTH_IsOk(HEALTH_FOO))
+  {
+    return;
+  }
+  HAL_StatusTypeDef status = FOO_Update(&foo);
+  HEALTH_Report(HEALTH_FOO, status);
+  if (status == HAL_OK)
+  {
+    printf("foo: %.3f\r\n", FOO_GetSomeRandomData(&foo));
+  }
 }
 
 /*
@@ -578,7 +738,8 @@ static void Task_LogSample(void)
   e.timestamp_ms         = HAL_GetTick();
 
   e.lmt84_temp_c         = NAN;  /* LMT84_GetTempC(&lmt84)          */
-  e.mcp9808_temp_c       = MCP9808_GetTempC(&mcp9808);
+  /* A sensor in ERROR logs NAN rather than its last (stale) good value. */
+  e.mcp9808_temp_c       = HEALTH_IsOk(HEALTH_MCP9808) ? MCP9808_GetTempC(&mcp9808) : NAN;
   e.ntc_temp_c           = NAN;  /* NTC_GetTempC(&ntc)              */
 
   e.ms5611_pressure_mbar = NAN;  /* MS5611_GetPressureMbar(&ms5611) */
@@ -606,14 +767,32 @@ static void Task_LogFlush(void)
   printf("Log flush: %u logs, %lu dropped total\r\n",
          (unsigned)LOGBUF_GetCount(&logbuf), (unsigned long)LOGBUF_GetDropped(&logbuf));
 
-  /* Flash first: it's quick and doesn't depend on the SD card being healthy. */
-  if (FLASHLOG_IsReady(&flashlog) && FLASHLOG_WriteLogs(&flashlog, &logbuf) != HAL_OK)
+  /* Flash first: it's quick and doesn't depend on the SD card being healthy.
+     A full log region isn't a hardware fault, so it doesn't count as a failure. */
+  if (HEALTH_IsOk(HEALTH_FLASH) && !FLASHLOG_IsFull(&flashlog))
   {
-    printf("FLASHLOG write failed%s\r\n", FLASHLOG_IsFull(&flashlog) ? " - flash log full" : "");
+    HAL_StatusTypeDef status = FLASHLOG_WriteLogs(&flashlog, &logbuf);
+    if (FLASHLOG_IsFull(&flashlog))
+    {
+      printf("FLASHLOG full - later logs go to the SD card only\r\n");
+      status = HAL_OK;
+    }
+    else if (status != HAL_OK)
+    {
+      printf("FLASHLOG write failed\r\n");
+    }
+    HEALTH_Report(HEALTH_FLASH, status);
   }
 
-  MICROSD_WriteTo(&logbuf);
-  MICROSD_Sync();
+  if (HEALTH_IsOk(HEALTH_MICROSD))
+  {
+    FRESULT res = MICROSD_WriteTo(&logbuf);
+    if (res == FR_OK)
+    {
+      res = MICROSD_Sync();
+    }
+    HEALTH_Report(HEALTH_MICROSD, (res == FR_OK) ? HAL_OK : HAL_ERROR);
+  }
 
   LOGBUF_Clear(&logbuf);
 }

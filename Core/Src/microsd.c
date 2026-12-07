@@ -11,18 +11,36 @@ static FIL fil; 		//File handle
 static FRESULT fres; //Result after operationss
 
 FRESULT MICROSD_Init(void){
-  fres = f_mount(&FatFs, "",  1);
+  static uint8_t first_call = 1;
+  BYTE open_mode = FA_WRITE | FA_CREATE_ALWAYS;   /* first call: new file */
+
+  if(!first_call){
+    /* Recovery: drop whatever is left of the old mount (may fail if the card
+       is gone - that's fine), then re-mount and append to the existing file. */
+    f_close(&fil);
+    f_mount(NULL, "", 0);
+    memset(&fil, 0, sizeof(fil));
+    open_mode = FA_WRITE | FA_OPEN_APPEND;
+  }
+  first_call = 0;
+
+  fres = f_mount(&FatFs, "",  1);   /* 1 = mount now, re-initialises the card */
   if(fres != FR_OK){
     myprintf("f_mount error (%i)\r\n", fres);
     return fres;
   }
 
-  fres = f_open(&fil, "HAB5DATA.csv", FA_WRITE | FA_CREATE_ALWAYS);
+  fres = f_open(&fil, "HAB5DATA.csv", open_mode);
   if(fres != FR_OK){
     myprintf("f_open error (%i)\r\n", fres);
     f_mount(NULL, "", 0);
+    memset(&fil, 0, sizeof(fil));
     return fres;
-  } 
+  }
+
+  if(f_size(&fil) > 0){
+    return FR_OK;   /* appending to a file that already has its header */
+  }
 
   UINT bw;
   const char *header = 
