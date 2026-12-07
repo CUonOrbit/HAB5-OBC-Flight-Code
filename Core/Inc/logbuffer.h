@@ -1,7 +1,7 @@
 /*
  * logbuffer.h - RAM buffer of telemetry logs waiting to be written to storage
  *
- * A LOG_Entry is one snapshot: a timestamp plus the latest value from every
+ * A LOG_Entry is one snapshot: a log ID, a timestamp plus the latest value from every
  * sensor. A LOGBUF_HandleTypeDef is a list of those entries.
  *
  * Data flow (rates from the duty cycle table):
@@ -13,12 +13,14 @@
  *     microSD writers (each writes every entry), then calls LOGBUF_Clear().
  *
  * Writers should take a const pointer and read entries[0 .. count-1]:
- *   HAL_StatusTypeDef XXX_WriteLogs(XXX_HandleTypeDef *dev, const LOGBUF_HandleTypeDef *buf);
+ *   FLASHLOG_WriteLogs(&flashlog, &logbuf);   (flashlog.c - NOR flash)
+ *   MICROSD_WriteTo(&logbuf);                 (microsd.c  - CSV on the SD card)
  *
  * Example (main.c, USER CODE 4):
  *   static void Task_LogSample(void)          // every LOG_SAMPLE_PERIOD_MS
  *   {
  *       LOG_Entry e;
+ *       e.log_id         = next_log_id++;
  *       e.timestamp_ms   = HAL_GetTick();
  *       e.mcp9808_temp_c = MCP9808_GetTempC(&mcp9808);
  *       ...one line per field...
@@ -26,8 +28,8 @@
  *   }
  *   static void Task_LogFlush(void)           // every LOG_FLUSH_PERIOD_MS
  *   {
- *       W25Q128_WriteLogs(&flash, &logbuf);
- *       SD_WriteLogs(&sd, &logbuf);
+ *       FLASHLOG_WriteLogs(&flashlog, &logbuf);
+ *       MICROSD_WriteTo(&logbuf);
  *       LOGBUF_Clear(&logbuf);
  *   }
  */
@@ -45,12 +47,13 @@
 #define LOG_BUFFER_CAPACITY    ((LOG_FLUSH_PERIOD_MS / LOG_SAMPLE_PERIOD_MS) + 8u)   /* 70 */
 
 /*
- * One log: timestamp + latest value of every sensor (60 bytes).
+ * One log: log ID + timestamp + latest value of every sensor (64 bytes).
  * Every field is 4 bytes, so there's no padding and the layout in RAM is
  * exactly what gets written to flash. If you change this struct, update the
  * post-flight decoder and the size check below.
  */
 typedef struct {
+    uint32_t log_id;                /* increments by 1 per sample since boot; a gap = dropped log */
     uint32_t timestamp_ms;          /* ms since boot (HAL_GetTick) */
 
     float lmt84_temp_c;             /* LMT84LPM internal analog temp, C  (1 Hz) */
@@ -68,7 +71,7 @@ typedef struct {
     float imu_gyro_dps[3];          /* ISM330DHCX gyro X/Y/Z, deg/s      (12.5 Hz) */
 } LOG_Entry;
 
-_Static_assert(sizeof(LOG_Entry) == 60, "LOG_Entry layout changed - update the decoder and this check");
+_Static_assert(sizeof(LOG_Entry) == 64, "LOG_Entry layout changed - update the decoder and this check");
 
 typedef struct {
     LOG_Entry entries[LOG_BUFFER_CAPACITY];

@@ -35,7 +35,7 @@ typedef struct {
 /* Returns HAL_OK on success, or an error code if the sensor didn't respond /
    chip ID didn't match (helps you catch wiring problems early). */
 HAL_StatusTypeDef BMP280_Init(BMP280_HandleTypeDef *dev, I2C_HandleTypeDef *hi2c, uint32_t interval_ms);
-void               BMP280_Update(BMP280_HandleTypeDef *dev);
+HAL_StatusTypeDef BMP280_Update(BMP280_HandleTypeDef *dev);
 float              BMP280_GetTempC(BMP280_HandleTypeDef *dev);
 float              BMP280_GetPressurePa(BMP280_HandleTypeDef *dev);
 
