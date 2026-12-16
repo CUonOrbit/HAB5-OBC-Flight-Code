@@ -69,6 +69,15 @@ extern void initialise_monitor_handles(void);
    as an error on the status LED. */
 #define FOO_TEMPLATE_ENABLED 0
 
+/* New-flight boot (NV_NEW_FLIGHT set): every LED blinks for this long,
+   toggling every NEW_FLIGHT_LAMP_TOGGLE_MS, before the flash is wiped. */
+#define NEW_FLIGHT_LAMP_TEST_MS   3000u
+#define NEW_FLIGHT_LAMP_TOGGLE_MS 100u
+/* During the wipe LEDs 0..7 are a progress bar: LED 0 blinking at the start,
+   all 8 blinking when done (held for NEW_FLIGHT_DONE_HOLD_MS, then cleared). */
+#define NEW_FLIGHT_PROGRESS_LEDS  8u
+#define NEW_FLIGHT_DONE_HOLD_MS   2000u
+
 /* Status LEDs (see health.h). Each blink is a 250 ms flash.
    Module LED: off while OK; flashes every 2 s while the module is in ERROR
    (re-init being retried).
@@ -101,12 +110,13 @@ SPI_HandleTypeDef hspi2;
 
 /* USER CODE BEGIN PV */
 MCP9808_HandleTypeDef mcp9808;
-MS5611_HandleTypeDef MS5611; /*create struct for C1-C6,i2c1 etc*/
+MS5611_HandleTypeDef ms5611;   /* barometer: calibration C1-C6, I2C bus, last reading */
 FOO_HandleTypeDef foo; //TEMPLATE: we add a PV for foo
 W25Q128_HandleTypeDef flash;
 NVSTORE_HandleTypeDef nv;   /* non-volatile vars (boot count, battery usage, ...) */
 FLASHLOG_HandleTypeDef flashlog;   /* telemetry log in the NOR flash */
 LOGBUF_HandleTypeDef logbuf;   /* logs waiting for the next 5 s storage write */
+static LOG_Entry last_log;     /* most recent sample, printed by Task_LogPrint */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -123,6 +133,7 @@ static void Task_FOO(void) __attribute__((unused)); //TEMPLATE: we add a task fo
 static void Task_MS5611(void);
 static void Task_LogSample(void);
 static void Task_LogFlush(void);
+static void Task_LogPrint(void);
 static void Task_Health(void);
 
 /* Module init functions: used at boot and for every recovery attempt by the
@@ -130,8 +141,10 @@ static void Task_Health(void);
 static HAL_StatusTypeDef Start_Flash(void);
 static HAL_StatusTypeDef Start_MicroSD(void);
 static HAL_StatusTypeDef Start_MCP9808(void);
+static HAL_StatusTypeDef Start_MS5611(void);
 static HAL_StatusTypeDef Start_FOO(void) __attribute__((unused)); //TEMPLATE: every component gets an init function for the health monitor
 static void I2C1_RecoverBus(void);
+static void I2C1_Scan(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -187,6 +200,9 @@ int main(void)
 
   HEALTH_SetStatusLed(LED_HEALTH_STATUS);
 
+  I2C1_RecoverBus();
+  I2C1_Scan();   /* lists every I2C1 address that ACKs (MCP9808 = 0x18, MS5611 = 0x76/0x77) */
+
   /* Bring up every module through the health monitor (health.h). Each one
      ends up OK (status LED solid) or ERROR (LED blinking, re-init retried
      every retry_ms). Tasks are always scheduled and skip their work while
@@ -225,10 +241,10 @@ int main(void)
   /* Sensors: 3 failed reads in a row before ERROR, so one glitch on the
      bus doesn't trigger a re-init. */
   HEALTH_AddModule(HEALTH_MCP9808, "mcp9808", LED_HEALTH_MCP9808, 3, 2000, Start_MCP9808);
+  HEALTH_AddModule(HEALTH_MS5611,  "ms5611",  LED_HEALTH_MS5611,  3, 2000, Start_MS5611);
 
   /* TODO: register each sensor here as its driver is added (its LED stays
      off until then):
-     HEALTH_AddModule(HEALTH_MS5611, "ms5611", LED_HEALTH_MS5611, 3, 2000, Start_MS5611);
      HEALTH_AddModule(HEALTH_IMU,    "imu",    LED_HEALTH_IMU,    3, 2000, Start_IMU);
      HEALTH_AddModule(HEALTH_LMT84,  "lmt84",  LED_HEALTH_LMT84,  3, 2000, Start_LMT84);
      HEALTH_AddModule(HEALTH_NTC,    "ntc",    LED_HEALTH_NTC,    3, 2000, Start_NTC);
@@ -248,16 +264,9 @@ int main(void)
 
   Scheduler_AddTask(Task_MCP9808, 1000, "mcp9808");
 
-  /* MS5611 barometer: old-style init carried over from feature/ms5611-driver.
-     TODO: move to HEALTH_AddModule(HEALTH_MS5611, ..., Start_MS5611) like the MCP9808. */
-  if (MS5611_Init(&MS5611, &hi2c1, 0x76 << 1) == HAL_OK)
-  {
-    Scheduler_AddTask(Task_MS5611, 100, "ms5611"); /*100ms achieves 5hz sampling rate*/
-  }
-  else
-  {
-    printf("MS5611 init failed - check wiring/address (0x76 vs 0x77)\r\n");
-  }
+  /* 100 ms: each call alternates a pressure / temperature conversion, so a
+     full reading every 200 ms (5 Hz). */
+  Scheduler_AddTask(Task_MS5611, 100, "ms5611");
 
   Scheduler_AddTask(Task_LED, 50, "led"); /* runs LED_Update() for blinking LEDs */
   Scheduler_AddTask(Task_Health, HEALTH_TASK_PERIOD_MS, "health"); /* re-init modules in ERROR */
@@ -269,6 +278,7 @@ int main(void)
   LOGBUF_Init(&logbuf);
   Scheduler_AddTask(Task_LogSample, LOG_SAMPLE_PERIOD_MS, "log_sample");
   Scheduler_AddTask(Task_LogFlush,  LOG_FLUSH_PERIOD_MS,  "log_flush");
+  Scheduler_AddTask(Task_LogPrint,  2000,                 "log_print");   /* console snapshot */
 
   /* USER CODE END 2 */
 
@@ -536,6 +546,18 @@ void FLASHLOG_KeepAlive(void)
   HAL_IWDG_Refresh(&hiwdg);
 }
 
+/* Called by FLASHLOG_Reset after every erase: progress bar on LEDs 0-7. */
+void FLASHLOG_ResetProgress(uint32_t done, uint32_t total)
+{
+  LED_ShowProgress(done, total, NEW_FLIGHT_PROGRESS_LEDS);
+}
+
+/* Called by LED_LampTest on every toggle. */
+void LED_KeepAlive(void)
+{
+  HAL_IWDG_Refresh(&hiwdg);
+}
+
 /* Called by the health monitor just before each re-init attempt. */
 void HEALTH_KeepAlive(void)
 {
@@ -553,6 +575,7 @@ void HEALTH_KeepAlive(void)
 static HAL_StatusTypeDef Start_Flash(void)
 {
   static uint8_t boot_counted = 0;   /* count the boot once, not on every recovery */
+  static uint8_t new_flight_checked = 0;   /* check NV_NEW_FLIGHT once per power-up */
 
   if (W25Q128_Init(&flash, &hspi2, FLASH_CS_GPIO_Port, FLASH_CS_Pin) != HAL_OK)
   {
@@ -570,6 +593,57 @@ static HAL_StatusTypeDef Start_Flash(void)
     return HAL_ERROR;
   }
 
+  /* Telemetry log goes after the nvstore sectors and uses NVSTORE to
+     remember where it got to. */
+  if (FLASHLOG_Init(&flashlog, &flash, &nv) != HAL_OK)
+  {
+    printf("FLASHLOG init failed\r\n");
+    return HAL_ERROR;
+  }
+
+  /* New flight requested (NVSTORE_RequestNewFlight, over UART on the ground)?
+     Blink every LED to signal it, then FLASHLOG_Reset(): it zeroes every NV
+     variable (boot count, battery usage, log address, NV_NEW_FLIGHT) FIRST,
+     then erases the flash log region (~40 s+, feeds the watchdog). The SD
+     card is not touched. A reset part-way through never repeats the wipe.
+     Only checked on the first successful start: a flash recovery mid-flight
+     must never wipe the logs. Done before the boot is counted, so the first
+     boot of the new flight is boot 1. */
+  if (!new_flight_checked)
+  {
+    new_flight_checked = 1;
+    /* Debug: break on the next line and type  nv.values[3] = 1  in the
+       Debug Console to force a new-flight boot. */
+    if (NVSTORE_IsNewFlightRequested(&nv))
+    {
+      printf("NEW FLIGHT: resetting NV variables and wiping the flash log (SD card untouched)\r\n");
+      LED_LampTest(NEW_FLIGHT_LAMP_TEST_MS, NEW_FLIGHT_LAMP_TOGGLE_MS);
+
+      /* LEDs 0-7 show the erase progress (FLASHLOG_ResetProgress below). */
+      HAL_StatusTypeDef status = FLASHLOG_Reset(&flashlog);
+
+      /* Done: hold "all blinking" for a moment, then clear the LEDs - the
+         health monitor only drives the LEDs of registered modules. */
+      uint32_t t0 = HAL_GetTick();
+      while (status == HAL_OK && (HAL_GetTick() - t0) < NEW_FLIGHT_DONE_HOLD_MS)
+      {
+        LED_ShowProgress(1, 1, NEW_FLIGHT_PROGRESS_LEDS);
+        HAL_Delay(50);
+        HAL_IWDG_Refresh(&hiwdg);
+      }
+      for (uint16_t i = 0; i < NEW_FLIGHT_PROGRESS_LEDS; i++)
+      {
+        LED_Off(i);
+      }
+
+      if (status != HAL_OK)
+      {
+        printf("NEW FLIGHT: reset FAILED\r\n");
+        return HAL_ERROR;
+      }
+    }
+  }
+
   if (!boot_counted)
   {
     NVSTORE_Set(&nv, NV_BOOT_COUNT, NVSTORE_Get(&nv, NV_BOOT_COUNT) + 1);
@@ -584,13 +658,6 @@ static HAL_StatusTypeDef Start_Flash(void)
          (unsigned long)NVSTORE_Get(&nv, NV_BOOT_COUNT),
          (unsigned long)NVSTORE_Get(&nv, NV_BATTERY_USAGE));
 
-  /* Telemetry log goes after the nvstore sectors and uses NVSTORE to
-     remember where it got to. */
-  if (FLASHLOG_Init(&flashlog, &flash, &nv) != HAL_OK)
-  {
-    printf("FLASHLOG init failed\r\n");
-    return HAL_ERROR;
-  }
   printf("FLASHLOG: %lu entries stored, room for %lu more%s\r\n",
          (unsigned long)FLASHLOG_GetEntryCount(&flashlog),
          (unsigned long)FLASHLOG_GetFreeEntries(&flashlog),
@@ -613,6 +680,49 @@ static HAL_StatusTypeDef Start_MCP9808(void)
     return HAL_ERROR;
   }
   return HAL_OK;
+}
+
+/* MS5611 barometer on I2C1. Address is 0b111011C, C = NOT CSB:
+   CSB high = 0x76, CSB low = 0x77. Our board ACKs at 0x77 (confirmed by
+   the boot "I2C1 scan" line). */
+#define MS5611_I2C_ADDR  (0x77 << 1)
+
+static HAL_StatusTypeDef Start_MS5611(void)
+{
+  I2C1_RecoverBus();
+
+  /* Check for an ACK first so the log says *why* init failed. */
+  if (HAL_I2C_IsDeviceReady(&hi2c1, MS5611_I2C_ADDR, 2, 10) != HAL_OK)
+  {
+    printf("MS5611 init failed - no ACK at 0x%02X (wiring/power/PS pin, or address 0x76 vs 0x77)\r\n",
+           MS5611_I2C_ADDR >> 1);
+    return HAL_ERROR;
+  }
+  if (MS5611_Init(&ms5611, &hi2c1, MS5611_I2C_ADDR) != HAL_OK)
+  {
+    printf("MS5611 init failed - ACKed at 0x%02X but reset/PROM read or PROM CRC failed\r\n",
+           MS5611_I2C_ADDR >> 1);
+    return HAL_ERROR;
+  }
+  printf("MS5611 PROM C1-C6: %u %u %u %u %u %u\r\n",
+         ms5611.C1, ms5611.C2, ms5611.C3, ms5611.C4, ms5611.C5, ms5611.C6);
+  return HAL_OK;
+}
+
+/* Print the address of every device that ACKs on I2C1 (debug aid at boot). */
+static void I2C1_Scan(void)
+{
+  uint8_t found = 0;
+  printf("I2C1 scan:");
+  for (uint16_t addr = 0x08; addr < 0x78; addr++)
+  {
+    if (HAL_I2C_IsDeviceReady(&hi2c1, addr << 1, 1, 2) == HAL_OK)
+    {
+      printf(" 0x%02X", addr);
+      found++;
+    }
+  }
+  printf(found ? "\r\n" : " no devices found\r\n");
 }
 
 /* TEMPLATE: the component's init function for the health monitor.
@@ -704,14 +814,11 @@ static void Task_MCP9808(void)
   }
   HAL_StatusTypeDef status = MCP9808_Update(&mcp9808);
   HEALTH_Report(HEALTH_MCP9808, status);
-  if (status == HAL_OK)
-  {
-    printf("MCP9808 Temp: %.2f C\r\n", MCP9808_GetTempC(&mcp9808));
-  }
-  else
+  if (status != HAL_OK)
   {
     printf("MCP9808 read failed\r\n");
   }
+  /* Readings are printed by Task_LogPrint. */
 }
 
 static void Task_LED(void) {
@@ -736,7 +843,19 @@ static void Task_FOO(void)
 
 static void Task_MS5611(void)
 {
-    MS5611_Update(&MS5611);
+  if (!HEALTH_IsOk(HEALTH_MS5611))
+  {
+    return;
+  }
+  /* Returns HAL_OK while a conversion is still in progress, so only real bus
+     or data errors count towards the failure limit. */
+  HAL_StatusTypeDef status = MS5611_Update(&ms5611);
+  HEALTH_Report(HEALTH_MS5611, status);
+  if (status != HAL_OK)
+  {
+    printf("MS5611 read failed\r\n");
+  }
+  /* Readings are printed by Task_LogPrint. */
 }
 
 /*
@@ -761,8 +880,8 @@ static void Task_LogSample(void)
   e.mcp9808_temp_c       = HEALTH_IsOk(HEALTH_MCP9808) ? MCP9808_GetTempC(&mcp9808) : NAN;
   e.ntc_temp_c           = NAN;  /* NTC_GetTempC(&ntc)              */
 
-  e.ms5611_pressure_mbar = NAN;  /* MS5611_GetPressureMbar(&ms5611) */
-  e.ms5611_temp_c        = NAN;  /* MS5611_GetTempC(&ms5611)        */
+  e.ms5611_pressure_mbar = HEALTH_IsOk(HEALTH_MS5611) ? MS5611_GetPressureMbar(&ms5611) : NAN;
+  e.ms5611_temp_c        = HEALTH_IsOk(HEALTH_MS5611) ? MS5611_GetTempC(&ms5611)        : NAN;
 
   e.ina228_bus_v         = NAN;  /* INA228_GetBusVoltage(&ina228)   */
   e.ina228_current_ma    = NAN;  /* INA228_GetCurrentmA(&ina228)    */
@@ -775,6 +894,30 @@ static void Task_LogSample(void)
   }
 
   LOGBUF_Add(&logbuf, &e);       /* if full, it's dropped and counted */
+  last_log = e;                  /* kept for Task_LogPrint */
+}
+
+/*
+ * Print the most recent log to the console, one labelled line per group.
+ * Every sensor runs at its own rate, so this shows one consistent snapshot
+ * instead of each sensor printing on its own schedule. nan = no data
+ * (sensor not fitted yet, or in ERROR).
+ */
+static void Task_LogPrint(void)
+{
+  const LOG_Entry *e = &last_log;
+
+  printf("---- log #%lu  t=%lu ms ----\r\n",
+         (unsigned long)e->log_id, (unsigned long)e->timestamp_ms);
+  printf("  Temp     MCP9808: %.2f C   LMT84: %.2f C   NTC: %.2f C\r\n",
+         e->mcp9808_temp_c, e->lmt84_temp_c, e->ntc_temp_c);
+  printf("  MS5611   Pressure: %.2f mbar   Temp: %.2f C\r\n",
+         e->ms5611_pressure_mbar, e->ms5611_temp_c);
+  printf("  INA228   Bus: %.3f V   Current: %.2f mA   Power: %.2f mW\r\n",
+         e->ina228_bus_v, e->ina228_current_ma, e->ina228_power_mw);
+  printf("  IMU      Accel: %.3f %.3f %.3f g   Gyro: %.2f %.2f %.2f dps\r\n",
+         e->imu_accel_g[0], e->imu_accel_g[1], e->imu_accel_g[2],
+         e->imu_gyro_dps[0], e->imu_gyro_dps[1], e->imu_gyro_dps[2]);
 }
 
 /*

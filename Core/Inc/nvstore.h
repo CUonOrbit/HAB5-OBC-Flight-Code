@@ -47,7 +47,7 @@ typedef enum {
     NV_BOOT_COUNT = 0,     /* incremented once per boot in main.c */
     NV_BATTERY_USAGE,      /* e.g. mAh consumed - units up to whoever updates it */
     NV_FLASHLOG_ADDR,      /* next free byte of the flash telemetry log (flashlog.c) */
-    NV_SPARE_3,
+    NV_NEW_FLIGHT,         /* non-zero = prepare for a new flight on the next boot
     NV_VAR_COUNT
 } NVSTORE_VarId;
 
@@ -85,5 +85,13 @@ HAL_StatusTypeDef NVSTORE_Save(NVSTORE_HandleTypeDef *nv);
 
 /* Set every value back to 0 and save (e.g. ground reset before flight). */
 HAL_StatusTypeDef NVSTORE_ResetAll(NVSTORE_HandleTypeDef *nv);
+
+/*
+ * New-flight flag (NV_NEW_FLIGHT).
+ * NVSTORE_RequestNewFlight: set the flag and save it 
+ * NVSTORE_IsNewFlightRequested: 1 if the flag is set.
+ */
+HAL_StatusTypeDef NVSTORE_RequestNewFlight(NVSTORE_HandleTypeDef *nv);
+uint8_t           NVSTORE_IsNewFlightRequested(NVSTORE_HandleTypeDef *nv);
 
 #endif /* NVSTORE_H */

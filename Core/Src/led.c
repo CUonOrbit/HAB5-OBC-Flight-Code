@@ -1,7 +1,5 @@
 #include "led.h"
 
-#define LED_COUNT 9
-
 typedef struct {
     GPIO_TypeDef *port;
     uint16_t pin;
@@ -89,5 +87,53 @@ void LED_Update(void) {
             LED_Write(led, !led->is_on);
             led->last_toggle = current_tick;
         }
+    }
+}
+
+#define LED_PROGRESS_BLINK_MS 250u
+
+void LED_ShowProgress(uint32_t done, uint32_t total, uint8_t count) {
+    if (count == 0)
+        return;
+    if (count > LED_COUNT)
+        count = LED_COUNT;
+
+    /* 1 LED at the start, all `count` at the end. */
+    uint32_t lit = (total == 0 || done >= total)
+                 ? count
+                 : 1u + (uint32_t)((uint64_t)done * (count - 1u) / total);
+
+    /* Blink phase from the clock, so the lit LEDs flash together however
+       often this is called. */
+    uint8_t phase_on = ((HAL_GetTick() / LED_PROGRESS_BLINK_MS) & 1u) == 0;
+
+    for (uint8_t i = 0; i < count; i++) {
+        if (i < lit && phase_on)
+            LED_On(i);
+        else
+            LED_Off(i);
+    }
+}
+
+__attribute__((weak)) void LED_KeepAlive(void) {
+    /* Override in main.c to refresh the watchdog. */
+}
+
+void LED_LampTest(uint32_t duration_ms, uint32_t toggle_ms) {
+    uint32_t t0 = HAL_GetTick();
+    uint8_t on = 0;
+
+    while ((uint32_t)(HAL_GetTick() - t0) < duration_ms) {
+        on = !on;
+        for (int i = 0; i < LED_COUNT; i++) {
+            leds[i].on_ms = leds[i].off_ms = 0;   /* stop any blinking */
+            LED_Write(&leds[i], on);
+        }
+        HAL_Delay(toggle_ms);
+        LED_KeepAlive();
+    }
+
+    for (int i = 0; i < LED_COUNT; i++) {
+        LED_Write(&leds[i], 0);
     }
 }

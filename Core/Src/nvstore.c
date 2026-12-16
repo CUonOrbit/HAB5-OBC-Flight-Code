@@ -236,3 +236,14 @@ HAL_StatusTypeDef NVSTORE_ResetAll(NVSTORE_HandleTypeDef *nv)
     nv->dirty = 1;   /* save even if everything was already 0 */
     return NVSTORE_Save(nv);
 }
+
+HAL_StatusTypeDef NVSTORE_RequestNewFlight(NVSTORE_HandleTypeDef *nv)
+{
+    NVSTORE_Set(nv, NV_NEW_FLIGHT, 1);
+    return NVSTORE_Save(nv);
+}
+
+uint8_t NVSTORE_IsNewFlightRequested(NVSTORE_HandleTypeDef *nv)
+{
+    return NVSTORE_Get(nv, NV_NEW_FLIGHT) != 0;
+}

@@ -120,6 +120,13 @@ __attribute__((weak)) void FLASHLOG_KeepAlive(void)
     /* Override in main.c to refresh the watchdog. */
 }
 
+__attribute__((weak)) void FLASHLOG_ResetProgress(uint32_t done, uint32_t total)
+{
+    (void)done;
+    (void)total;
+    /* Override in main.c to show erase progress (e.g. on the LEDs). */
+}
+
 HAL_StatusTypeDef FLASHLOG_Reset(FLASHLOG_HandleTypeDef *log)
 {
     if (log == NULL || !log->ready)
@@ -142,8 +149,10 @@ HAL_StatusTypeDef FLASHLOG_Reset(FLASHLOG_HandleTypeDef *log)
     printf("FLASHLOG: erasing 0x%06lX - 0x%06lX...\r\n",
            (unsigned long)log->start_addr, (unsigned long)log->end_addr);
 
-    uint32_t t0   = HAL_GetTick();
-    uint32_t addr = log->start_addr;
+    uint32_t t0    = HAL_GetTick();
+    uint32_t addr  = log->start_addr;
+    uint32_t total = log->end_addr - log->start_addr;
+    FLASHLOG_ResetProgress(0, total);
     while (addr < log->end_addr)
     {
         HAL_StatusTypeDef st;
@@ -166,12 +175,12 @@ HAL_StatusTypeDef FLASHLOG_Reset(FLASHLOG_HandleTypeDef *log)
             return HAL_ERROR;
         }
         addr += step;
+        FLASHLOG_ResetProgress(addr - log->start_addr, total);
 
         /* Progress every 1 MiB (~16 lines total) so it doesn't look hung. */
         if ((addr % (1024u * 1024u)) == 0)
         {
             uint32_t done  = addr - log->start_addr;
-            uint32_t total = log->end_addr - log->start_addr;
             printf("FLASHLOG: erased %lu / %lu KiB (%lu%%), %lu s elapsed\r\n",
                    (unsigned long)(done / 1024u), (unsigned long)(total / 1024u),
                    (unsigned long)((uint64_t)done * 100u / total),
