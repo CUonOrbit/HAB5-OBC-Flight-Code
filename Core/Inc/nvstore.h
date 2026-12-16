@@ -47,7 +47,7 @@ typedef enum {
     NV_BOOT_COUNT = 0,     /* incremented once per boot in main.c */
     NV_BATTERY_USAGE,      /* e.g. mAh consumed - units up to whoever updates it */
     NV_FLASHLOG_ADDR,      /* next free byte of the flash telemetry log (flashlog.c) */
-    NV_NEW_FLIGHT,         /* non-zero = prepare for a new flight on the next boot
+    NV_NEW_FLIGHT,         /* non-zero = prepare for a new flight on the next boot */
     NV_VAR_COUNT
 } NVSTORE_VarId;
 

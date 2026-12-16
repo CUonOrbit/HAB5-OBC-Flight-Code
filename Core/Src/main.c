@@ -612,7 +612,7 @@ static HAL_StatusTypeDef Start_Flash(void)
   if (!new_flight_checked)
   {
     new_flight_checked = 1;
-    /* Debug: break on the next line and type  nv.values[3] = 1  in the
+    /* Debug: breakpoint on the next line and type  nv.values[3] = 1  in the
        Debug Console to force a new-flight boot. */
     if (NVSTORE_IsNewFlightRequested(&nv))
     {
