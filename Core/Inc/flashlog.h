@@ -115,6 +115,14 @@ uint8_t FLASHLOG_IsBlank(const LOG_Entry *entry);
  */
 void FLASHLOG_KeepAlive(void);
 
+/*
+ * FLASHLOG_ResetProgress - called by FLASHLOG_Reset() once before the erase
+ * (done = 0) and after every block / sector erase, up to done == total
+ * (bytes). Weak, empty by default; main.c overrides it to show the progress
+ * on the LEDs.
+ */
+void FLASHLOG_ResetProgress(uint32_t done, uint32_t total);
+
 /* Getters */
 uint8_t  FLASHLOG_IsReady(const FLASHLOG_HandleTypeDef *log);
 uint8_t  FLASHLOG_IsFull(const FLASHLOG_HandleTypeDef *log);
